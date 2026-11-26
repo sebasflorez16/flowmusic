@@ -28,6 +28,9 @@ export function TVScreen() {
   // es siempre confiable.
   const [muted, setMuted] = useState<boolean>(true)
   const [isFullscreen, setIsFullscreen] = useState(false)
+  // 'sound' = intenta autoplay con sonido (kiosco configurado); 'muted' = el
+  // navegador lo bloqueó, se reproduce en silencio para que NUNCA se pare.
+  const [playMode, setPlayMode] = useState<'sound' | 'muted'>('sound')
 
   const currentIdRef = useRef<number | null>(null)
   const queueRef = useRef<QueueItem[]>([])
@@ -38,6 +41,8 @@ export function TVScreen() {
   // ¿El usuario ya interactuó (tocó "Activar sonido") en esta carga de página?
   // Solo entonces se puede desmutear sin que el navegador pause el video.
   const activatedRef = useRef(false)
+  // Temporizador que comprueba si arrancó con sonido (si no, cae a silencio).
+  const soundCheckRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Estado actual del reproductor (se actualiza con onStateChange).
   const playerStateRef = useRef<number>(PLAYER_UNSTARTED)
   // Timestamp real en que empezó la canción actual (para el heartbeat).
@@ -96,6 +101,25 @@ export function TVScreen() {
     return () => document.removeEventListener('fullscreenchange', onChange)
   }, [])
 
+  // Cualquier primer clic/tap/tecla en la página activa el sonido (el navegador
+  // exige un gesto una vez). Así no hay que buscar el botón.
+  useEffect(() => {
+    const activate = () => {
+      if (activatedRef.current) return
+      activatedRef.current = true
+      sendCommand('unMute')
+      sendCommand('playVideo')
+      setMuted(false)
+    }
+    window.addEventListener('pointerdown', activate, { once: true })
+    window.addEventListener('keydown', activate, { once: true })
+    return () => {
+      window.removeEventListener('pointerdown', activate)
+      window.removeEventListener('keydown', activate)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   /**
    * Al cargar un video nuevo: fuerza el arranque y restaura el sonido.
    *
@@ -105,17 +129,26 @@ export function TVScreen() {
    */
   const handleIframeLoad = () => {
     playerStateRef.current = PLAYER_UNSTARTED
-    // Fuerza el arranque (en silencio es confiable) con varios reintentos.
+    // Fuerza el arranque con varios reintentos.
     for (const delay of [300, 900, 1600, 2600]) {
       setTimeout(() => sendCommand('playVideo'), delay)
     }
-    // Desmutear SOLO si el usuario ya interactuó; si no, el navegador pausaría
-    // el video (autoplay con sonido sin gesto está bloqueado).
+    // Desmutear si el usuario ya interactuó (su clic da la activación necesaria).
     if (!mutedRef.current && activatedRef.current) {
       for (const delay of [500, 1200, 2000]) {
         setTimeout(() => sendCommand('unMute'), delay)
       }
     }
+
+    // Si intentamos con sonido y a los 4s no está reproduciendo, el navegador
+    // bloqueó el audio: caemos a silencio para que la música NUNCA se quede
+    // sin arrancar. (Si el navegador permite autoplay con sonido, no se dispara.)
+    if (soundCheckRef.current) clearTimeout(soundCheckRef.current)
+    soundCheckRef.current = setTimeout(() => {
+      if (playerStateRef.current !== PLAYER_PLAYING) {
+        setPlayMode('muted')
+      }
+    }, 4000)
   }
 
   /** Marca el inicio de la canción actual para el heartbeat. */
@@ -299,6 +332,7 @@ export function TVScreen() {
     const interval = setInterval(() => void load(false), 60000)
     return () => {
       clearInterval(interval)
+      if (soundCheckRef.current) clearTimeout(soundCheckRef.current)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -357,7 +391,7 @@ export function TVScreen() {
   const upcoming = snapshot?.queue.filter((item) => item.id !== currentId) ?? []
   const videoId = current?.playlist_item.youtube_id
   const embedUrl = videoId
-    ? `https://www.youtube.com/embed/${videoId}?autoplay=1&mute=1&playsinline=1&rel=0&controls=1&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`
+    ? `https://www.youtube.com/embed/${videoId}?autoplay=1${playMode === 'muted' ? '&mute=1' : ''}&playsinline=1&rel=0&controls=1&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`
     : null
 
   return (
