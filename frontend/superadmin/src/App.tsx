@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 
-import { api, clearToken, getEmail, getRole, getToken, setEmail, setRole, setToken } from '@/api'
+import { api, clearToken, getEmail, getRole, getToken, setEmail, setRole, setTokens } from '@/api'
 import { CreateBarForm } from '@/CreateBarForm'
 import { VendorPanel } from '@/VendorPanel'
 import { VendorsManager } from '@/VendorsManager'
@@ -59,7 +59,7 @@ export default function App() {
   }, [token])
 
   const onLogin = (data: LoginResponse) => {
-    setToken(data.access)
+    setTokens(data.access, data.refresh)
     setRole(data.role)
     setEmail(data.email)
     setRoleState(data.role)

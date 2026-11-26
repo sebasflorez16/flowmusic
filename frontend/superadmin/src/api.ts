@@ -1,9 +1,10 @@
-/** Cliente HTTP con JWT para el panel del superadmin. */
+/** Cliente HTTP del panel de administración (JWT con refresco automático). */
 
 import type { Role } from '@/types'
 
 const API_URL = import.meta.env.VITE_API_URL ?? '/api/v1'
 const TOKEN_KEY = 'musicflow.superadmin.token'
+const REFRESH_KEY = 'musicflow.superadmin.refresh'
 const ROLE_KEY = 'musicflow.superadmin.role'
 const EMAIL_KEY = 'musicflow.superadmin.email'
 
@@ -11,12 +12,14 @@ export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY)
 }
 
-export function setToken(token: string) {
-  localStorage.setItem(TOKEN_KEY, token)
+export function setTokens(access: string, refresh: string) {
+  localStorage.setItem(TOKEN_KEY, access)
+  localStorage.setItem(REFRESH_KEY, refresh)
 }
 
 export function clearToken() {
   localStorage.removeItem(TOKEN_KEY)
+  localStorage.removeItem(REFRESH_KEY)
   localStorage.removeItem(ROLE_KEY)
   localStorage.removeItem(EMAIL_KEY)
 }
@@ -58,6 +61,26 @@ function extractError(body: unknown): string | null {
   return null
 }
 
+/** Renueva el access token usando el refresh. */
+async function tryRefresh(): Promise<boolean> {
+  const refresh = localStorage.getItem(REFRESH_KEY)
+  if (!refresh) return false
+  try {
+    const response = await fetch(`${API_URL}/auth/refresh/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh }),
+    })
+    if (!response.ok) return false
+    const data = (await response.json()) as { access?: string; refresh?: string }
+    if (!data.access) return false
+    setTokens(data.access, data.refresh ?? refresh)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers)
   headers.set('Content-Type', 'application/json')
@@ -65,6 +88,21 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   if (token) headers.set('Authorization', `Bearer ${token}`)
 
   const response = await fetch(`${API_URL}${path}`, { ...options, headers })
+
+  // Token vencido: intenta refrescar una vez y reintenta. Las rutas de auth
+  // (login/refresh) no se refrescan para no perder el mensaje de error.
+  if (response.status === 401 && !path.startsWith('/auth/')) {
+    if (await tryRefresh()) {
+      return api<T>(path, options)
+    }
+    if (token) {
+      // Sesión no recuperable: vuelve al login (recarga limpia).
+      clearToken()
+      window.location.reload()
+    }
+    throw new ApiError('Sesión expirada. Inicia sesión de nuevo.', 401)
+  }
+
   if (!response.ok) {
     const body = await response.json().catch(() => ({}))
     throw new ApiError(extractError(body) ?? response.statusText, response.status)

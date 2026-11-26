@@ -84,6 +84,7 @@ export interface VendorSummary {
 
 export interface LoginResponse {
   access: string
+  refresh: string
   role: Role
   email: string
 }
