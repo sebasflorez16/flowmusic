@@ -9,8 +9,6 @@ const PLAYER_ENDED = 0
 const PLAYER_PLAYING = 1
 /** Duración por defecto (seg) si la canción no trae duración. */
 const DEFAULT_DURATION = 180
-/** Clave de localStorage para recordar la preferencia de sonido. */
-const MUTE_KEY = 'musicflow.tv.muted'
 
 /**
  * Vista TV: reproduce la cola de YouTube en pantalla completa.
@@ -25,9 +23,10 @@ export function TVScreen() {
   const [snapshot, setSnapshot] = useState<TVSnapshot | null>(null)
   const [currentId, setCurrentId] = useState<number | null>(null)
   const [messageIndex, setMessageIndex] = useState(0)
-  const [muted, setMuted] = useState<boolean>(
-    () => localStorage.getItem(MUTE_KEY) !== 'false',
-  )
+  // Siempre arranca en silencio: los navegadores bloquean el autoplay CON
+  // sonido hasta que el usuario interactúa una vez. En silencio el autoplay
+  // es siempre confiable.
+  const [muted, setMuted] = useState<boolean>(true)
   const [isFullscreen, setIsFullscreen] = useState(false)
 
   const currentIdRef = useRef<number | null>(null)
@@ -36,6 +35,9 @@ export function TVScreen() {
   const autodjRef = useRef(false)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const mutedRef = useRef(muted)
+  // ¿El usuario ya interactuó (tocó "Activar sonido") en esta carga de página?
+  // Solo entonces se puede desmutear sin que el navegador pause el video.
+  const activatedRef = useRef(false)
   // Estado actual del reproductor (se actualiza con onStateChange).
   const playerStateRef = useRef<number>(PLAYER_UNSTARTED)
   // Timestamp real en que empezó la canción actual (para el heartbeat).
@@ -51,7 +53,6 @@ export function TVScreen() {
 
   useEffect(() => {
     mutedRef.current = muted
-    localStorage.setItem(MUTE_KEY, String(muted))
   }, [muted])
 
   /** Envía un comando al reproductor de YouTube vía postMessage. */
@@ -65,10 +66,13 @@ export function TVScreen() {
     }
   }
 
-  /** Activa o silencia el sonido (persiste entre canciones y recargas). */
+  /** Activa o silencia el sonido. Activar cuenta como interacción del usuario. */
   const toggleMute = () => {
     if (muted) {
+      // El clic da la "activación de usuario" necesaria para sonar.
+      activatedRef.current = true
       sendCommand('unMute')
+      sendCommand('playVideo')
       setMuted(false)
     } else {
       sendCommand('mute')
@@ -101,12 +105,14 @@ export function TVScreen() {
    */
   const handleIframeLoad = () => {
     playerStateRef.current = PLAYER_UNSTARTED
-    for (const delay of [300, 900, 1600]) {
+    // Fuerza el arranque (en silencio es confiable) con varios reintentos.
+    for (const delay of [300, 900, 1600, 2600]) {
       setTimeout(() => sendCommand('playVideo'), delay)
     }
-    if (!mutedRef.current) {
-      // Reintenta el unmute unas pocas veces (el player puede tardar en estar listo).
-      for (const delay of [400, 900, 1500]) {
+    // Desmutear SOLO si el usuario ya interactuó; si no, el navegador pausaría
+    // el video (autoplay con sonido sin gesto está bloqueado).
+    if (!mutedRef.current && activatedRef.current) {
+      for (const delay of [500, 1200, 2000]) {
         setTimeout(() => sendCommand('unMute'), delay)
       }
     }
