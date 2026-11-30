@@ -1,0 +1,27 @@
+# Contexto de build desde la raíz del monorepo (Dockerfile raíz).
+# Solo se copia `backend/` a la imagen, así que excluimos cachés, entornos
+# locales y artefactos que no deben viajar al contenedor de producción.
+**/.git
+**/.gitignore
+**/.env
+**/.env.*
+!**/.env.example
+**/.venv
+**/venv
+**/env
+**/__pycache__
+**/*.py[cod]
+**/*.egg-info
+**/node_modules
+**/dist
+**/build
+**/.pytest_cache
+**/.mypy_cache
+**/.coverage
+**/htmlcov
+**/staticfiles
+**/media
+**/celerybeat-schedule
+**/*.log
+**/*.sqlite3
+**/.DS_Store

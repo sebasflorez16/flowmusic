@@ -1,0 +1,22 @@
+# Configuración del servicio web (Django) cuando Railway construye desde la
+# RAÍZ del monorepo.
+#
+# Railway lee este archivo desde el Root Directory del servicio. Como el repo es
+# un monorepo (backend + frontends + landing), sin este archivo Railpack no
+# encuentra un proyecto construible en la raíz y el build falla. Aquí forzamos
+# el build con el Dockerfile de la raíz, que copia `backend/` a la imagen.
+#
+# Alternativa recomendada por Railway: poner el Root Directory del servicio en
+# `backend/`. En ese caso se usan `backend/Dockerfile` y `backend/railway.toml`,
+# que se mantienen intactos.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+startCommand = "./entrypoint.sh"
+healthcheckPath = "/health/"
+healthcheckTimeout = 120
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
