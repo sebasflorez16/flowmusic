@@ -85,14 +85,28 @@ class AdminTenantSerializer(TenantSerializer):
 
     next_billing_date = serializers.DateField(read_only=True)
     last_payment = serializers.SerializerMethodField()
+    access_status = serializers.CharField(read_only=True)
+    days_until_due = serializers.IntegerField(read_only=True, allow_null=True)
+    last_active_date = serializers.SerializerMethodField()
 
     class Meta(TenantSerializer.Meta):
-        fields = TenantSerializer.Meta.fields + ("next_billing_date", "last_payment")
+        fields = TenantSerializer.Meta.fields + (
+            "next_billing_date",
+            "last_payment",
+            "access_status",
+            "days_until_due",
+            "last_active_date",
+        )
 
     def get_last_payment(self, obj):
         """Devuelve la fecha del último pago registrado."""
         last = obj.payments.filter(status=Payment.Status.PAID).order_by("-paid_at").first()
         return last.paid_at if last else None
+
+    def get_last_active_date(self, obj):
+        """Devuelve la última fecha con uso registrado del bar (o None)."""
+        last = obj.usage_days.order_by("-date").first()
+        return last.date if last else None
 
 
 class AdminTenantUpdateSerializer(serializers.ModelSerializer):

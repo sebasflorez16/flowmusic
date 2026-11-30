@@ -2,7 +2,7 @@
 
 from django.contrib import admin
 
-from .models import Domain, Tenant
+from .models import Domain, Tenant, TenantUsageDaily
 
 
 @admin.register(Tenant)
@@ -29,3 +29,33 @@ class DomainAdmin(admin.ModelAdmin):
     list_display = ("domain", "tenant", "is_primary")
     list_filter = ("is_primary",)
     search_fields = ("domain",)
+
+
+@admin.register(TenantUsageDaily)
+class TenantUsageDailyAdmin(admin.ModelAdmin):
+    """Uso diario de los bares (lectura para soporte y cobranza)."""
+
+    list_display = (
+        "tenant",
+        "date",
+        "songs_played",
+        "song_requests",
+        "autodj_songs",
+        "tv_pings",
+        "last_seen",
+    )
+    list_filter = ("date",)
+    search_fields = ("tenant__name", "tenant__slug")
+    date_hierarchy = "date"
+    readonly_fields = (
+        "tenant",
+        "date",
+        "first_seen",
+        "last_seen",
+        "tv_pings",
+        "dashboard_pings",
+        "songs_played",
+        "song_requests",
+        "autodj_songs",
+        "last_event",
+    )

@@ -22,6 +22,44 @@ export interface AdminTenant {
   last_payment: string | null
   max_tables: number
   included_tables: number
+  access_status: 'sin_fecha' | 'activo' | 'gracia' | 'vencido' | 'cancelado'
+  days_until_due: number | null
+  last_active_date: string | null
+}
+
+/** Un día de uso del bar (serie diaria). */
+export interface UsageDay {
+  date: string
+  active: boolean
+  songs_played: number
+  song_requests: number
+  autodj_songs: number
+  tv_pings: number
+}
+
+/** Resumen de uso diario, estado de acceso y cobro de un bar. */
+export interface UsageRow {
+  id: number
+  name: string
+  slug: string
+  plan: string
+  subscription_status: string
+  next_billing_date: string | null
+  access_status: 'sin_fecha' | 'activo' | 'gracia' | 'vencido' | 'cancelado'
+  days_until_due: number | null
+  last_active_date: string | null
+  usage_status: 'activo' | 'bajo' | 'inactivo' | 'sin_datos'
+  active_days_7d: number
+  active_days_30d: number
+  songs_played_7d: number
+  song_requests_7d: number
+  autodj_songs_7d: number
+  songs_played_30d: number
+  avg_songs_per_active_day_30d: number
+  monthly_total: number
+  last_payment: string | null
+  paid_this_month: number
+  series: UsageDay[]
 }
 
 export interface OverdueBar {

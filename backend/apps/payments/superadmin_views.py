@@ -14,6 +14,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.core.models import PlanPrice, Tenant
+from apps.core.usage import build_usage_overview
 from apps.payments.models import Expense, Payment
 from apps.payments.serializers import (
     AdminTenantCreateSerializer,
@@ -219,6 +220,66 @@ class OverdueView(APIView):
                     "days_overdue": (today - t.next_billing_date).days,
                 }
             )
+        return Response(data)
+
+
+class UsageOverviewView(APIView):
+    """Uso diario por bar (señal real de actividad) para cobranza y soporte.
+
+    Devuelve, por cada bar, la serie diaria de los últimos ``days`` días y
+    agregados (días activos, canciones, peticiones y AutoDJ). También incluye el
+    estado de acceso según ``next_billing_date`` y datos financieros por bar
+    (mensualidad, pagado del mes y último pago).
+    """
+
+    permission_classes = [IsMusicFlowStaff]
+
+    def get(self, request):
+        try:
+            days = int(request.query_params.get("days", 14))
+        except (TypeError, ValueError):
+            days = 14
+
+        tenants = list(Tenant.objects.all().order_by("name"))
+        tenant_by_id = {t.id: t for t in tenants}
+        data = build_usage_overview(tenants, days=days)
+
+        # Datos financieros por bar en bloque (para comparar uso vs. cobro).
+        prices = {p.plan: p for p in PlanPrice.objects.filter(is_active=True)}
+        last_payments = {
+            p.tenant_id: p
+            for p in Payment.objects.filter(status=Payment.Status.PAID)
+            .order_by("tenant_id", "-paid_at")
+            .distinct("tenant_id")
+        }
+        today = timezone.localdate()
+        paid_this_month = {
+            row["tenant_id"]: float(row["total"])
+            for row in Payment.objects.filter(
+                status=Payment.Status.PAID,
+                billing_period__year=today.year,
+                billing_period__month=today.month,
+            )
+            .values("tenant_id")
+            .annotate(total=Sum("amount"))
+        }
+
+        for row in data:
+            tenant = tenant_by_id.get(row["id"])
+            price = prices.get(tenant.plan) if tenant else None
+            if price is not None:
+                extra = max(0, tenant.max_tables - price.included_tables)
+                row["monthly_total"] = float(
+                    price.monthly_price + extra * price.extra_table_price
+                )
+            else:
+                row["monthly_total"] = 0
+            last_payment = last_payments.get(row["id"])
+            row["last_payment"] = (
+                last_payment.paid_at.isoformat() if last_payment else None
+            )
+            row["paid_this_month"] = paid_this_month.get(row["id"], 0)
+
         return Response(data)
 
 

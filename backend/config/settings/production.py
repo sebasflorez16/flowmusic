@@ -55,6 +55,15 @@ if env("AWS_S3_BUCKET_NAME", default=""):  # noqa: F405
     AWS_QUERYSTRING_AUTH = False  # URLs públicas (para logos y QR)
 
 # ---------------------------------------------------------------------------
+# Cobro y uso (producción)
+# ---------------------------------------------------------------------------
+# En producción sí se hace cumplir la fecha límite de uso del bar (con el
+# período de gracia configurado). En desarrollo queda apagado por defecto para
+# no interrumpir demos ni pruebas.
+ENFORCE_SUBSCRIPTION_EXPIRY = env.bool("ENFORCE_SUBSCRIPTION_EXPIRY", default=True)  # noqa: F405
+SUBSCRIPTION_GRACE_DAYS = env.int("SUBSCRIPTION_GRACE_DAYS", default=5)  # noqa: F405
+
+# ---------------------------------------------------------------------------
 # Caché con Redis (producción)
 # ---------------------------------------------------------------------------
 # Se usa Redis para cachear búsquedas de YouTube y metadatos, compartiendo la

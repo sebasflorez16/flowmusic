@@ -11,6 +11,7 @@ from rest_framework import permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.core.usage import record_tenant_usage
 from apps.tenants.music.models import PlaylistItem, QueueItem, SongRequest
 
 # Estimación de ventas: cada petición aprobada ~ una bebida extra (COP).
@@ -23,6 +24,9 @@ class AnalyticsSummaryView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
+        # Latido del dashboard: señal de que el dueño está usando el sistema.
+        record_tenant_usage(getattr(request, "tenant", None), "dashboard")
+
         total_requests = SongRequest.objects.count()
         approved_requests = SongRequest.objects.filter(
             status=SongRequest.Status.APPROVED

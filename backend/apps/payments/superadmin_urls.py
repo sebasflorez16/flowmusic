@@ -12,6 +12,7 @@ from apps.payments.superadmin_views import (
     StaffCreateView,
     StaffListView,
     SummaryView,
+    UsageOverviewView,
 )
 from apps.payments.vendor_views import (
     VendorDetailView,
@@ -28,6 +29,7 @@ urlpatterns = [
     path("admin/payments/", PaymentListCreateView.as_view(), name="admin-payments"),
     path("admin/expenses/", ExpenseListCreateView.as_view(), name="admin-expenses"),
     path("admin/overdue/", OverdueView.as_view(), name="admin-overdue"),
+    path("admin/usage/", UsageOverviewView.as_view(), name="admin-usage"),
     path("admin/staff/", StaffCreateView.as_view(), name="admin-staff"),
     path("admin/staff/list/", StaffListView.as_view(), name="admin-staff-list"),
     path("admin/plan-prices/", PlanPriceListCreateView.as_view(), name="admin-plan-prices"),

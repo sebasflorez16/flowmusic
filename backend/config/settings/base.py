@@ -291,6 +291,25 @@ YT_CIRCUIT_FAILS = env.int("YT_CIRCUIT_FAILS", default=12)
 YT_CIRCUIT_COOLDOWN = env.int("YT_CIRCUIT_COOLDOWN", default=300)
 
 # ---------------------------------------------------------------------------
+# Suscripciones y uso
+# ---------------------------------------------------------------------------
+# Días de gracia después de ``next_billing_date`` antes de suspender el servicio
+# del bar (AutoDJ y peticiones). Se puede desactivar por completo con
+# ``ENFORCE_SUBSCRIPTION_EXPIRY`` (en desarrollo queda apagado por defecto).
+SUBSCRIPTION_GRACE_DAYS = env.int("SUBSCRIPTION_GRACE_DAYS", default=5)
+ENFORCE_SUBSCRIPTION_EXPIRY = env.bool("ENFORCE_SUBSCRIPTION_EXPIRY", default=False)
+
+# ---------------------------------------------------------------------------
+# AutoDJ (variedad y rotación)
+# ---------------------------------------------------------------------------
+# Consultas que se combinan por llamada, ventana de "no repetir" (horas) y
+# rotación mínima (nº de canciones distintas antes de poder repetir una).
+AUTODJ_QUERIES_PER_CALL = env.int("AUTODJ_QUERIES_PER_CALL", default=3)
+AUTODJ_SEARCH_LIMIT = env.int("AUTODJ_SEARCH_LIMIT", default=25)
+AUTODJ_REPEAT_HOURS = env.int("AUTODJ_REPEAT_HOURS", default=3)
+AUTODJ_MIN_ROTATION = env.int("AUTODJ_MIN_ROTATION", default=40)
+
+# ---------------------------------------------------------------------------
 # Channels (WebSockets)
 # ---------------------------------------------------------------------------
 # Redis es obligatorio (no usar in-memory) para que las notificaciones lleguen

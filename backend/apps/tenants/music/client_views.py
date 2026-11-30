@@ -10,6 +10,7 @@ import logging
 import random
 from datetime import timedelta
 
+from django.conf import settings
 from django.utils import timezone
 from django_tenants.utils import schema_context
 from rest_framework import permissions, status
@@ -17,6 +18,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.core.models import Tenant
+from apps.core.usage import record_tenant_usage, tenant_access_payload, tenant_service_blocked
 from apps.tenants.marketing.serializers import DisplayMessageSerializer
 from apps.tenants.marketing.views import active_messages
 from apps.tenants.music.events import emit_queue_updated, emit_request_created
@@ -40,6 +42,14 @@ ACTIVE_STATUSES = ("approved", "playing")
 # menores de 90 segundos (shorts/intros). Así el bar siempre suena con canciones.
 MIN_AUTODJ_DURATION = 90
 MAX_AUTODJ_DURATION = 600
+
+# Variedad y rotación del AutoDJ: cuántas consultas se combinan por llamada y
+# cuántas canciones distintas deben sonar antes de poder repetir una. Esto evita
+# el bucle de 4-5 canciones cuando el pool de una sola búsqueda se agota.
+AUTODJ_QUERIES_PER_CALL = getattr(settings, "AUTODJ_QUERIES_PER_CALL", 3)
+AUTODJ_SEARCH_LIMIT = getattr(settings, "AUTODJ_SEARCH_LIMIT", 25)
+AUTODJ_REPEAT_HOURS = getattr(settings, "AUTODJ_REPEAT_HOURS", 3)
+AUTODJ_MIN_ROTATION = getattr(settings, "AUTODJ_MIN_ROTATION", 40)
 
 # Consultas de búsqueda por género para el AutoDJ. Cada género tiene la consulta
 # general + artistas representativos: los resultados genéricos traen sobre todo
@@ -121,6 +131,93 @@ def _autodj_queries(tenant) -> list[str]:
         if custom:
             return [custom]
     return GENRE_QUERIES.get(tenant.genre, GENRE_QUERIES["crossover"])
+
+
+def _last_played_youtube_ids(limit: int) -> set[str]:
+    """IDs de las últimas ``limit`` canciones que sonaron (para rotación)."""
+    ids = (
+        QueueItem.objects.filter(
+            status__in=(QueueItem.Status.PLAYING, QueueItem.Status.PLAYED)
+        )
+        .order_by("-created_at")
+        .values_list("playlist_item__youtube_id", flat=True)[:limit]
+    )
+    return set(ids)
+
+
+def _filter_candidates(candidates: list[dict], excluded: set[str]) -> list[dict]:
+    """Filtra candidatos normales que no estén en el conjunto excluido."""
+    return [
+        result
+        for result in candidates
+        if _is_normal_song(result) and result["youtube_id"] not in excluded
+    ]
+
+
+def _collect_autodj_candidates(tenant) -> list[dict]:
+    """Reúne candidatos de varias búsquedas del género (sin duplicados).
+
+    Se eligen solo algunas consultas por llamada (rotando) para que a lo largo
+    de la noche el AutoDJ descubra canciones distintas en vez de quedarse con el
+    mismo top de una única búsqueda.
+    """
+    queries = _autodj_queries(tenant)
+    if not queries:
+        return []
+
+    count = max(1, min(AUTODJ_QUERIES_PER_CALL, len(queries)))
+    chosen = random.sample(queries, count) if count < len(queries) else queries
+
+    results: list[dict] = []
+    seen: set[str] = set()
+    for query in chosen:
+        for result in cached_search(query, limit=AUTODJ_SEARCH_LIMIT):
+            youtube_id = result.get("youtube_id")
+            if not youtube_id or youtube_id in seen:
+                continue
+            seen.add(youtube_id)
+            results.append(result)
+    return results
+
+
+def _pick_autodj_candidate(tenant, candidates: list[dict]) -> dict | None:
+    """Elige una canción respetando el género y evitando repetir recientemente.
+
+    Reglas (de más estricta a más permisiva, para no dejar el bar en silencio):
+    1. Excluye lo sonado en la ventana de repetición + la rotación mínima.
+    2. Si no alcanza, relaja la rotación mínima pero mantiene la ventana.
+    3. Si aún no alcanza, reduce la ventana a 2 horas.
+    4. Último recurso: permite repetir, pero nunca la misma canción inmediata.
+    """
+    recently = recently_played_ids(hours=AUTODJ_REPEAT_HOURS)
+    excluded = recently | _last_played_youtube_ids(AUTODJ_MIN_ROTATION)
+    pool = _filter_candidates(candidates, excluded)
+
+    if not pool:
+        pool = _filter_candidates(candidates, recently)
+
+    if not pool:
+        pool = _filter_candidates(candidates, recently_played_ids(hours=2))
+
+    if not pool:
+        pool = _filter_candidates(candidates, _last_played_youtube_ids(1))
+
+    if not pool:
+        return None
+
+    # El estilo del bar manda: si no es variado ni personalizado, solo se
+    # aceptan canciones que coincidan con las palabras clave del género. El
+    # fallback final existe únicamente para evitar silencios.
+    if tenant.genre not in (Tenant.Genre.CROSSOVER, Tenant.Genre.CUSTOM):
+        genre_pool = [r for r in pool if _matches_genre(r, tenant.genre)]
+        if genre_pool:
+            pool = genre_pool
+
+    random.shuffle(pool)
+    for candidate in pool[:6]:
+        if cached_embeddable(candidate["youtube_id"]):
+            return candidate
+    return None
 
 
 def seed_catalog_by_genre(tenant, limit: int = 20) -> int:
@@ -221,6 +318,8 @@ class ClientTableDetailView(APIView):
             if not table.is_active:
                 return Response({"detail": "Esta mesa no está activa."}, status=status.HTTP_403_FORBIDDEN)
 
+            record_tenant_usage(tenant, "tv", throttle=120)
+
             playing = QueueItem.objects.filter(status=QueueItem.Status.PLAYING).first()
             queue = QueueItem.objects.filter(status__in=ACTIVE_STATUSES).order_by("position")
             catalog = PlaylistItem.objects.all().order_by("title")
@@ -232,6 +331,7 @@ class ClientTableDetailView(APIView):
                     "bar_slug": tenant.slug,
                     "table_number": table.number,
                     "requests_limit": tenant.requests_per_hour_limit,
+                    "access": tenant_access_payload(tenant),
                     "playing": QueueItemSerializer(playing).data if playing else None,
                     "queue": QueueItemSerializer(queue, many=True).data,
                     "catalog": PlaylistItemSerializer(catalog, many=True).data,
@@ -266,6 +366,15 @@ class ClientRequestView(APIView):
             return Response({"detail": "Bar no encontrado."}, status=status.HTTP_404_NOT_FOUND)
 
         with schema_context(tenant.schema_name):
+            if tenant_service_blocked(tenant):
+                return Response(
+                    {
+                        "detail": "El servicio del bar está suspendido por falta de pago.",
+                        "access": tenant_access_payload(tenant),
+                    },
+                    status=status.HTTP_402_PAYMENT_REQUIRED,
+                )
+
             try:
                 table = Table.objects.get(qr_hash=qr_hash)
             except Table.DoesNotExist:
@@ -322,6 +431,7 @@ class ClientRequestView(APIView):
             song_request = SongRequest.objects.create(
                 table=table, playlist_item=playlist_item
             )
+            record_tenant_usage(tenant, "request", requests=1)
             emit_request_created(slug)
             return Response(
                 SongRequestSerializer(song_request).data, status=status.HTTP_201_CREATED
@@ -346,6 +456,8 @@ class ClientTVView(APIView):
             return Response({"detail": "Bar no encontrado."}, status=status.HTTP_404_NOT_FOUND)
 
         with schema_context(tenant.schema_name):
+            record_tenant_usage(tenant, "tv", throttle=60)
+
             playing = QueueItem.objects.filter(status=QueueItem.Status.PLAYING).first()
             queue = QueueItem.objects.filter(status__in=ACTIVE_STATUSES).order_by("position")
             messages = active_messages()
@@ -353,6 +465,7 @@ class ClientTVView(APIView):
             return Response(
                 {
                     "bar_name": tenant.name,
+                    "access": tenant_access_payload(tenant),
                     "playing": QueueItemSerializer(playing).data if playing else None,
                     "queue": QueueItemSerializer(queue, many=True).data,
                     "messages": DisplayMessageSerializer(messages, many=True).data,
@@ -363,9 +476,10 @@ class ClientTVView(APIView):
 class ClientAutoDJView(APIView):
     """AutoDJ: cuando la cola queda vacía, genera una canción coherente.
 
-    Busca una canción similar a las que ya se reprodujeron (usando los
-    relacionados de YouTube) para que el bar siga sonando acorde a su estilo
-    (p. ej. vallenato en un bar de vallenato) en vez de música aleatoria.
+    Busca en varias consultas del género del bar (o del género personalizado)
+    y elige una canción que no haya sonado recientemente. Mantiene una rotación
+    mínima para no repetir el mismo puñado de canciones durante la noche; si
+    YouTube no responde, cae al catálogo local sembrado por género.
     """
 
     authentication_classes = []
@@ -379,6 +493,18 @@ class ClientAutoDJView(APIView):
             return Response({"detail": "Bar no encontrado."}, status=status.HTTP_404_NOT_FOUND)
 
         with schema_context(tenant.schema_name):
+            # Fecha límite de uso: si el bar está vencido (y la política de
+            # cobro está activa), el AutoDJ deja de generar música nueva.
+            if tenant_service_blocked(tenant):
+                return Response(
+                    {
+                        "detail": "El servicio está suspendido por falta de pago.",
+                        "access": tenant_access_payload(tenant),
+                        **_tv_snapshot(tenant),
+                    },
+                    status=status.HTTP_402_PAYMENT_REQUIRED,
+                )
+
             if not tenant.autodj_enabled:
                 return Response(_tv_snapshot(tenant))
 
@@ -393,47 +519,20 @@ class ClientAutoDJView(APIView):
                 status=QueueItem.Status.PLAYED, played_at=timezone.now()
             )
 
-            # Busca música del género del bar (o el género personalizado del
-            # dueño). Usa 2 consultas al azar (genérica + artista) para tener más
-            # candidatos y variar; la caché las sirve casi sin costo.
-            queries = _autodj_queries(tenant)
-            pools: list[list[dict]] = [
-                cached_search(q, limit=25)
-                for q in random.sample(queries, min(2, len(queries)))
-            ]
+            # Reúne candidatos de varias búsquedas del género (o del género
+            # personalizado) y elige evitando repetir canciones recientes.
+            candidates = _collect_autodj_candidates(tenant)
+            pick = _pick_autodj_candidate(tenant, candidates)
 
-            # 1) Filtra por duración normal + no repetida recientemente.
-            normal = [
-                r
-                for pool in pools
-                for r in pool
-                if _is_normal_song(r) and not is_recently_played(r["youtube_id"])
-            ]
-
-            # 2) Prioriza las que coinciden con el género del bar (palabras clave).
-            genre_matches = [r for r in normal if _matches_genre(r, tenant.genre)]
-            candidate_pool = genre_matches if genre_matches else normal
-
-            # 3) Si no hay candidatos de género, intenta queries de respaldo
-            #    (solo entonces, para no demorar la búsqueda principal).
-            if not candidate_pool:
-                for fb in ["exitos del momento", "canciones populares 2025"]:
-                    results = cached_search(fb, limit=25)
-                    fb_normal = [
-                        r for r in results
-                        if _is_normal_song(r) and not is_recently_played(r["youtube_id"])
-                    ]
-                    candidate_pool = [r for r in fb_normal if _matches_genre(r, tenant.genre)] or fb_normal
-                    if candidate_pool:
-                        break
-
-            random.shuffle(candidate_pool)
-
-            pick = None
-            for candidate in candidate_pool[:8]:
-                if cached_embeddable(candidate["youtube_id"]):
-                    pick = candidate
-                    break
+            # Respaldo: si no hubo candidatos, prueba búsquedas genéricas. El
+            # filtro de género se sigue aplicando dentro del selector.
+            if pick is None:
+                fallback_results: list[dict] = []
+                for fallback_query in ("exitos del momento", "canciones populares 2025"):
+                    fallback_results.extend(
+                        cached_search(fallback_query, limit=AUTODJ_SEARCH_LIMIT)
+                    )
+                pick = _pick_autodj_candidate(tenant, fallback_results)
 
             playlist_item = None
             if pick is not None:
@@ -456,12 +555,20 @@ class ClientAutoDJView(APIView):
                 # Respaldo: YouTube no dio nada (bloqueo/limitación/sin
                 # resultados). Reproducimos del catálogo local del bar —que se
                 # siembra por género— para que la música NUNCA se detenga.
-                recent_ids = recently_played_ids()
+                recent_ids = recently_played_ids(hours=AUTODJ_REPEAT_HOURS)
                 base = PlaylistItem.objects.exclude(youtube_id__in=recent_ids)
                 playlist_item = (
                     base.filter(autodj_approved=True).order_by("-play_count").first()
                     or base.order_by("-play_count").first()
                 )
+                if playlist_item is None:
+                    # Catálogo local pequeño: relaja la ventana a 2 horas.
+                    recent_ids = recently_played_ids(hours=2)
+                    base = PlaylistItem.objects.exclude(youtube_id__in=recent_ids)
+                    playlist_item = (
+                        base.filter(autodj_approved=True).order_by("-play_count").first()
+                        or base.order_by("-play_count").first()
+                    )
                 if playlist_item is None:
                     return Response(_tv_snapshot(tenant))
 
@@ -471,7 +578,11 @@ class ClientAutoDJView(APIView):
                 status=QueueItem.Status.PLAYING,
                 position=1,
                 estimated_wait_seconds=0,
+                started_at=timezone.now(),
             )
+            playlist_item.play_count += 1
+            playlist_item.save(update_fields=["play_count"])
+            record_tenant_usage(tenant, "autodj", songs=1, autodj=1)
 
             emit_queue_updated(slug, _tv_snapshot(tenant))
             return Response(_tv_snapshot(tenant))
@@ -513,6 +624,7 @@ class ClientPlayingView(APIView):
 
             item.playlist_item.play_count += 1
             item.playlist_item.save(update_fields=["play_count"])
+            record_tenant_usage(tenant, "play", songs=1)
 
             # Recalcula posiciones (2, 3, 4...) y tiempos de espera de las
             # aprobadas restantes. La posición 1 es la canción que suena.

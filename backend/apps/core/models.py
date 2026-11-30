@@ -8,6 +8,7 @@
 
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
 from django_tenants.models import DomainMixin, TenantMixin
 
 
@@ -164,6 +165,50 @@ class Tenant(TenantMixin):
         return self.subscription_status == self.SubscriptionStatus.ACTIVE
 
     @property
+    def days_until_due(self) -> int | None:
+        """Días que faltan para la próxima facturación (negativo = vencido).
+
+        ``None`` cuando el bar no tiene fecha límite configurada.
+        """
+        if self.next_billing_date is None:
+            return None
+        return (self.next_billing_date - timezone.localdate()).days
+
+    @property
+    def access_status(self) -> str:
+        """Estado de acceso según la fecha límite y el período de gracia.
+
+        Valores: ``sin_fecha`` (no hay vencimiento configurado), ``activo``,
+        ``gracia`` (vencido pero dentro del período de gracia), ``vencido`` y
+        ``cancelado``.
+        """
+        if self.subscription_status == self.SubscriptionStatus.CANCELED:
+            return "cancelado"
+        if self.next_billing_date is None:
+            return "sin_fecha"
+
+        days = self.days_until_due
+        grace_days = int(getattr(settings, "SUBSCRIPTION_GRACE_DAYS", 5))
+        if days is None or days >= 0:
+            return "activo"
+        if days >= -grace_days:
+            return "gracia"
+        return "vencido"
+
+    @property
+    def access_blocked(self) -> bool:
+        """Indica si el servicio del bar debe bloquearse por falta de pago.
+
+        Solo se bloquea cuando la política está activa
+        (``ENFORCE_SUBSCRIPTION_EXPIRY``) y el bar tiene una fecha límite
+        vencida (más allá del período de gracia) o está cancelado. Los bares sin
+        fecha configurada nunca se bloquean automáticamente.
+        """
+        if not getattr(settings, "ENFORCE_SUBSCRIPTION_EXPIRY", False):
+            return False
+        return self.access_status in ("vencido", "cancelado")
+
+    @property
     def monthly_total(self):
         """Precio mensual total = precio base del plan + mesas extra.
 
@@ -226,3 +271,55 @@ class PlanPrice(models.Model):
 
     def __str__(self) -> str:
         return f"{self.get_plan_display()} - ${self.monthly_price}"
+
+
+class TenantUsageDaily(models.Model):
+    """Uso agregado de un bar por día (señal de que el servicio está en uso).
+
+    Vive en el esquema público (``core``) para que el superadmin pueda comparar
+    todos los bares desde un solo lugar. Se alimenta de eventos ligeros de la
+    TV, el AutoDJ, la reproducción y las peticiones de los clientes.
+
+    Es una foto "aproximada" del uso diario: sirve para detectar bares que
+    dejaron de usar el sistema, comparar actividad entre bares y ver si un bar
+    vencido sigue operando.
+    """
+
+    tenant = models.ForeignKey(
+        "core.Tenant",
+        on_delete=models.CASCADE,
+        related_name="usage_days",
+        verbose_name="bar",
+    )
+    date = models.DateField("fecha", db_index=True)
+
+    first_seen = models.DateTimeField("primera actividad", null=True, blank=True)
+    last_seen = models.DateTimeField("última actividad", null=True, blank=True)
+
+    tv_pings = models.PositiveIntegerField("latidos de TV", default=0)
+    dashboard_pings = models.PositiveIntegerField("latidos del dashboard", default=0)
+    songs_played = models.PositiveIntegerField("canciones reproducidas", default=0)
+    song_requests = models.PositiveIntegerField("peticiones de clientes", default=0)
+    autodj_songs = models.PositiveIntegerField("canciones del AutoDJ", default=0)
+    last_event = models.CharField("último evento", max_length=40, blank=True)
+
+    class Meta:
+        verbose_name = "Uso diario del bar"
+        verbose_name_plural = "Uso diario de los bares"
+        unique_together = ("tenant", "date")
+        ordering = ("-date",)
+        indexes = [models.Index(fields=["tenant", "date"])]
+
+    def __str__(self) -> str:
+        return f"{self.tenant.name} - {self.date}"
+
+    @property
+    def is_active_day(self) -> bool:
+        """Indica si hubo actividad real ese día (música, peticiones o pantalla)."""
+        return bool(
+            self.songs_played
+            or self.song_requests
+            or self.tv_pings
+            or self.autodj_songs
+            or self.dashboard_pings
+        )

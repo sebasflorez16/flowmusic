@@ -4,9 +4,9 @@ import { api, clearToken, getEmail, getRole, getToken, setEmail, setRole, setTok
 import { CreateBarForm } from '@/CreateBarForm'
 import { VendorPanel } from '@/VendorPanel'
 import { VendorsManager } from '@/VendorsManager'
-import type { AdminTenant, LoginResponse, OverdueBar, Role, Staff, Summary } from '@/types'
+import type { AdminTenant, LoginResponse, OverdueBar, Role, Staff, Summary, UsageRow } from '@/types'
 
-type Tab = 'resumen' | 'bares' | 'cobrar' | 'cobros' | 'gastos' | 'socios' | 'vendedores'
+type Tab = 'resumen' | 'bares' | 'uso' | 'cobrar' | 'cobros' | 'gastos' | 'socios' | 'vendedores'
 
 const fmt = (n: number) =>
   '$' + n.toLocaleString('es-CO', { minimumFractionDigits: 0, maximumFractionDigits: 0 })
@@ -34,6 +34,7 @@ export default function App() {
   const [summary, setSummary] = useState<Summary | null>(null)
   const [tenants, setTenants] = useState<AdminTenant[]>([])
   const [overdue, setOverdue] = useState<OverdueBar[]>([])
+  const [usage, setUsage] = useState<UsageRow[]>([])
 
   const load = async () => {
     try {
@@ -50,6 +51,11 @@ export default function App() {
       setOverdue(await api<OverdueBar[]>('/admin/overdue/'))
     } catch {
       setOverdue([])
+    }
+    try {
+      setUsage(await api<UsageRow[]>('/admin/usage/?days=14'))
+    } catch {
+      setUsage([])
     }
   }
 
@@ -105,6 +111,7 @@ export default function App() {
           [
             ['resumen', 'Resumen'],
             ['bares', 'Bares'],
+            ['uso', 'Uso'],
             ['cobrar', 'Por cobrar'],
             ['cobros', 'Cobros'],
             ['gastos', 'Gastos'],
@@ -170,12 +177,15 @@ export default function App() {
           <CreateBarForm onDone={load} />
           <div className="glass panel">
             <h2>Bares ({tenants.length})</h2>
+            <div style={{ overflowX: 'auto' }}>
             <table>
               <thead>
                 <tr>
                   <th>Nombre</th>
                   <th>Plan</th>
                   <th>Estado</th>
+                  <th>Acceso</th>
+                  <th>Última actividad</th>
                   <th>Mesas</th>
                   <th>Próxima facturación</th>
                   <th>Último pago</th>
@@ -190,6 +200,10 @@ export default function App() {
                       <StatusBadge status={t.subscription_status} />
                     </td>
                     <td>
+                      <AccessBadge status={t.access_status} days={t.days_until_due} />
+                    </td>
+                    <td>{t.last_active_date ?? '—'}</td>
+                    <td>
                       <MaxTablesCell tenant={t} onDone={load} />
                     </td>
                     <td>{t.next_billing_date ?? '—'}</td>
@@ -198,9 +212,12 @@ export default function App() {
                 ))}
               </tbody>
             </table>
+            </div>
           </div>
         </div>
       )}
+
+      {tab === 'uso' && <UsagePanel rows={usage} />}
 
       {tab === 'cobrar' && (
         <div className="glass panel">
@@ -306,6 +323,165 @@ function MaxTablesCell({ tenant, onDone }: { tenant: AdminTenant; onDone: () => 
       {msg && (
         <span style={{ fontSize: 12, color: msg === '✓' ? 'var(--green)' : 'var(--red)' }}>{msg}</span>
       )}
+    </div>
+  )
+}
+
+/** Badge del estado de acceso según la fecha límite de uso. */
+function AccessBadge({ status, days }: { status: string; days: number | null }) {
+  const map: Record<string, [string, string]> = {
+    sin_fecha: ['Sin fecha', 'amber'],
+    activo: ['Al día', 'green'],
+    gracia: ['En gracia', 'amber'],
+    vencido: ['Vencido', 'red'],
+    cancelado: ['Cancelado', 'red'],
+  }
+  const [label, color] = map[status] ?? [status, 'amber']
+  const detail =
+    days !== null && (status === 'activo' || status === 'gracia' || status === 'vencido')
+      ? ` (${Math.abs(days)}d)`
+      : ''
+  return (
+    <span className={`badge ${color}`}>
+      {label}
+      {detail}
+    </span>
+  )
+}
+
+/** Badge del uso reciente (activo / bajo / inactivo). */
+function UsageStatusBadge({ status }: { status: string }) {
+  const map: Record<string, [string, string]> = {
+    activo: ['Activo', 'green'],
+    bajo: ['Bajo', 'amber'],
+    inactivo: ['Inactivo', 'red'],
+    sin_datos: ['Sin datos', 'amber'],
+  }
+  const [label, color] = map[status] ?? [status, 'amber']
+  return <span className={`badge ${color}`}>{label}</span>
+}
+
+/**
+ * Panel de uso diario por bar.
+ *
+ * Muestra una tabla comparativa (uso + cobro) y una gráfica de los últimos 14
+ * días para el bar seleccionado. Es la señal real de si el negocio está usando
+ * el sistema.
+ */
+function UsagePanel({ rows }: { rows: UsageRow[] }) {
+  const [selected, setSelected] = useState<number | null>(null)
+
+  if (rows.length === 0) {
+    return (
+      <div className="glass panel">
+        <h2>Uso por bar</h2>
+        <p style={{ color: 'var(--muted)' }}>
+          Aún no hay datos de uso. La actividad se registra cuando la TV, el AutoDJ
+          o los clientes usan el sistema.
+        </p>
+      </div>
+    )
+  }
+
+  const current = rows.find((r) => r.id === selected) ?? rows[0]
+  const maxSongs = Math.max(1, ...current.series.map((d) => d.songs_played))
+
+  return (
+    <div style={{ display: 'grid', gap: 16 }}>
+      <div className="glass panel">
+        <h2>Uso por bar (últimos 14 días)</h2>
+        <p style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 12 }}>
+          Actividad real registrada por día: días con uso, canciones reproducidas,
+          peticiones de clientes y canciones generadas por el AutoDJ.
+        </p>
+        <div style={{ overflowX: 'auto' }}>
+          <table>
+            <thead>
+              <tr>
+                <th>Bar</th>
+                <th>Uso</th>
+                <th>Días 7d</th>
+                <th>Días 30d</th>
+                <th>Canciones 7d</th>
+                <th>Peticiones 7d</th>
+                <th>AutoDJ 7d</th>
+                <th>Mensual</th>
+                <th>Pagado mes</th>
+                <th>Últ. pago</th>
+                <th>Últ. actividad</th>
+                <th>Acceso</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr
+                  key={r.id}
+                  onClick={() => setSelected(r.id)}
+                  style={r.id === current.id ? { background: 'rgba(139,92,246,0.12)' } : undefined}
+                >
+                  <td>{r.name}</td>
+                  <td>
+                    <UsageStatusBadge status={r.usage_status} />
+                  </td>
+                  <td>{r.active_days_7d}</td>
+                  <td>{r.active_days_30d}</td>
+                  <td>{r.songs_played_7d}</td>
+                  <td>{r.song_requests_7d}</td>
+                  <td>{r.autodj_songs_7d}</td>
+                  <td>{fmt(r.monthly_total)}</td>
+                  <td>{fmt(r.paid_this_month)}</td>
+                  <td>{r.last_payment ? new Date(r.last_payment).toLocaleDateString('es-CO') : '—'}</td>
+                  <td>{r.last_active_date ?? '—'}</td>
+                  <td>
+                    <AccessBadge status={r.access_status} days={r.days_until_due} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="glass panel">
+        <div className="row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
+          <h2 style={{ margin: 0 }}>Detalle diario · {current.name}</h2>
+          <select value={current.id} onChange={(e) => setSelected(Number(e.target.value))}>
+            {rows.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div style={{ display: 'flex', gap: 6, alignItems: 'flex-end', height: 120, marginTop: 16 }}>
+          {current.series.map((d) => (
+            <div
+              key={d.date}
+              style={{ flex: 1, textAlign: 'center' }}
+              title={`${d.date}: ${d.songs_played} canciones, ${d.song_requests} peticiones`}
+            >
+              <div
+                style={{
+                  height: Math.max(4, Math.round((d.songs_played / maxSongs) * 90)),
+                  background: d.active ? 'var(--purple)' : 'rgba(255,255,255,0.12)',
+                  borderRadius: 4,
+                }}
+              />
+              <div style={{ fontSize: 10, color: 'var(--muted)', marginTop: 4 }}>
+                {d.date.slice(8)}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div style={{ display: 'flex', gap: 16, marginTop: 12, fontSize: 12, color: 'var(--muted)' }}>
+          <span>Días activos 7d: <b>{current.active_days_7d}</b></span>
+          <span>Días activos 30d: <b>{current.active_days_30d}</b></span>
+          <span>Canciones 30d: <b>{current.songs_played_30d}</b></span>
+          <span>Promedio por día activo: <b>{current.avg_songs_per_active_day_30d}</b></span>
+        </div>
+      </div>
     </div>
   )
 }

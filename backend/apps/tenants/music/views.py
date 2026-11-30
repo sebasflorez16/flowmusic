@@ -13,6 +13,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.core.usage import record_tenant_usage
 from apps.tenants.music.events import emit_queue_updated
 from apps.tenants.music.models import PlaylistItem, QueueItem, SongRequest
 from apps.tenants.music.serializers import (
@@ -358,6 +359,7 @@ class QueuePlayView(APIView):
 
         item.playlist_item.play_count += 1
         item.playlist_item.save(update_fields=["play_count"])
+        record_tenant_usage(getattr(request, "tenant", None), "play", songs=1)
 
         # Reordena las aprobadas restantes (2, 3, 4...).
         remaining = list(
@@ -398,6 +400,7 @@ class PlaylistEnqueueView(APIView):
         )
         playlist_item.play_count += 1
         playlist_item.save(update_fields=["play_count"])
+        record_tenant_usage(getattr(request, "tenant", None), "play", songs=1)
 
         remaining = list(
             QueueItem.objects.filter(status=QueueItem.Status.APPROVED).order_by("position")
@@ -465,6 +468,7 @@ class PlayYouTubeView(APIView):
         )
         playlist_item.play_count += 1
         playlist_item.save(update_fields=["play_count"])
+        record_tenant_usage(getattr(request, "tenant", None), "play", songs=1)
 
         remaining = list(
             QueueItem.objects.filter(status=QueueItem.Status.APPROVED).order_by("position")
