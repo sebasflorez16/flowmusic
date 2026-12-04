@@ -5,7 +5,23 @@ const API_URL = import.meta.env.VITE_API_URL ?? '/api/v1'
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers)
   headers.set('Content-Type', 'application/json')
-  const response = await fetch(`${API_URL}${path}`, { ...options, headers })
+
+  // Sin timeout, una petición colgada (p. ej. el AutoDJ buscando en YouTube)
+  // bloqueaba los reintentos para siempre. 30s es suficiente con la caché.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 30000)
+
+  let response: Response
+  try {
+    response = await fetch(`${API_URL}${path}`, {
+      ...options,
+      headers,
+      signal: controller.signal,
+    })
+  } finally {
+    clearTimeout(timer)
+  }
+
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`)
   }

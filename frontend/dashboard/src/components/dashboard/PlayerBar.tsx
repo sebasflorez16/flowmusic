@@ -47,9 +47,9 @@ export function PlayerBar() {
     }
 
     void check()
-    // Cada 10s: si aparece/desaparece la TV, el panel toma o cede el relevo
-    // rápido y se evita audio doble.
-    const interval = setInterval(() => void check(), 10000)
+    // Cada 3s: si aparece/desaparece la TV, el panel toma o cede el relevo
+    // casi al instante y se evita audio doble.
+    const interval = setInterval(() => void check(), 3000)
     return () => {
       cancelled = true
       clearInterval(interval)

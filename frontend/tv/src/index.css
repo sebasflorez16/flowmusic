@@ -233,3 +233,19 @@ body,
 .tv-mini .tv-logo {
   width: 60px;
 }
+
+/* Contenedor del reproductor oficial de YouTube (IFrame API). */
+.yt-host {
+  position: absolute;
+  inset: 0;
+}
+.yt-player-el {
+  width: 100%;
+  height: 100%;
+}
+.yt-host iframe,
+.yt-player-el iframe {
+  width: 100%;
+  height: 100%;
+  border: none;
+}

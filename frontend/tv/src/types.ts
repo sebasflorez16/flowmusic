@@ -12,6 +12,7 @@ export interface QueueItem {
   table_number: number | null
   status: string
   position: number
+  started_at: string | null
 }
 
 export interface DisplayMessage {

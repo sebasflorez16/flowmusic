@@ -9,6 +9,7 @@ dentro del esquema de ese tenant usando ``schema_context``.
 import logging
 import random
 from datetime import timedelta
+from functools import wraps
 
 from django.conf import settings
 from django.core.cache import cache
@@ -68,7 +69,9 @@ BAD_REQUEST_TITLE_KEYWORDS = (
 
 # Presencia de la TV para que el panel sepa si debe reproducir en su pestaña.
 TV_PRESENCE_KEY = "tv_present:{tenant_id}"
-TV_PRESENCE_TTL = 180  # segundos
+# La TV late cada 20s; 90s tolera latidos retrasados y permite que el panel
+# tome el relevo rápido si la TV se cierra sin avisar.
+TV_PRESENCE_TTL = 90  # segundos
 
 # Videos que fallaron al reproducirse en esta TV/bar. Se excluyen del AutoDJ,
 # del buscador y de las peticiones por unos días para no repetir el error.
@@ -729,6 +732,33 @@ class ClientVideoErrorView(APIView):
             return Response({"ok": True, "blacklisted": blacklisted})
 
 
+def _autodj_single_flight(view_method):
+    """Evita que dos TVs/pestañas generen AutoDJ al mismo tiempo.
+
+    Si ya hay una generación en curso para el bar, la segunda llamada devuelve
+    el snapshot actual; la primera emitirá la canción nueva por WebSocket.
+    """
+
+    @wraps(view_method)
+    def wrapper(self, request, slug, *args, **kwargs):
+        try:
+            tenant = Tenant.objects.get(slug=slug)
+        except Tenant.DoesNotExist:
+            return view_method(self, request, slug, *args, **kwargs)
+
+        lock_key = f"autodj_lock:{tenant.pk}"
+        if not cache.add(lock_key, 1, timeout=120):
+            with schema_context(tenant.schema_name):
+                return Response(_tv_snapshot(tenant))
+
+        try:
+            return view_method(self, request, slug, *args, **kwargs)
+        finally:
+            cache.delete(lock_key)
+
+    return wrapper
+
+
 class ClientAutoDJView(APIView):
     """AutoDJ: cuando la cola queda vacía, genera una canción coherente.
 
@@ -741,6 +771,7 @@ class ClientAutoDJView(APIView):
     authentication_classes = []
     permission_classes = [permissions.AllowAny]
 
+    @_autodj_single_flight
     def post(self, request, slug):
         """Genera y reproduce una canción similar si la cola está vacía."""
         try:

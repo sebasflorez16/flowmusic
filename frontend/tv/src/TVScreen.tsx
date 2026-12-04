@@ -3,24 +3,90 @@ import { useEffect, useRef, useState } from 'react'
 import { api, notifyTVClosed } from '@/api'
 import type { QueueItem, TVSnapshot } from '@/types'
 
-/** Estados del reproductor de YouTube (IFrame API). */
+/** Estados del reproductor de YouTube (IFrame Player API). */
 const PLAYER_UNSTARTED = -1
 const PLAYER_ENDED = 0
 const PLAYER_PLAYING = 1
 
-/** Si el video no llega a reproducir en este tiempo, se asume error y se salta. */
+/** Si el video no avanza en este tiempo, se asume trabado/error y se salta. */
 const START_STALL_MS = 15000
-/** Cada cuánto revisa el estado el heartbeat. */
+/** Cada cuánto revisa el estado el watchdog. */
 const HEARTBEAT_MS = 3000
+/** Tiempo para confirmar que el autoplay con sonido funcionó. */
+const SOUND_FALLBACK_MS = 4000
+
+const YT_API_SRC = 'https://www.youtube.com/iframe_api'
+
+/** Tipos mínimos de la API oficial (evita depender de @types/youtube). */
+type YTPlayer = {
+  playVideo: () => void
+  pauseVideo: () => void
+  stopVideo: () => void
+  mute: () => void
+  unMute: () => void
+  getPlayerState: () => number
+  getCurrentTime: () => number
+  getDuration: () => number
+  loadVideoById: (
+    videoId: string | { videoId: string; startSeconds?: number },
+  ) => void
+  destroy: () => void
+}
+
+type YTEvent = { target: YTPlayer; data: number }
+
+type YTPlayerOptions = {
+  width?: string
+  height?: string
+  videoId?: string
+  playerVars?: Record<string, number | string>
+  events?: {
+    onReady?: (event: { target: YTPlayer }) => void
+    onStateChange?: (event: YTEvent) => void
+    onError?: (event: YTEvent) => void
+  }
+}
+
+type YTNamespace = {
+  Player: new (element: HTMLElement, options: YTPlayerOptions) => YTPlayer
+}
+
+declare global {
+  interface Window {
+    YT?: YTNamespace
+    onYouTubeIframeAPIReady?: () => void
+  }
+}
+
+let ytApiPromise: Promise<YTNamespace> | null = null
+
+/** Carga la API oficial de YouTube una sola vez por página. */
+function loadYouTubeApi(): Promise<YTNamespace> {
+  if (window.YT?.Player) return Promise.resolve(window.YT)
+  if (ytApiPromise) return ytApiPromise
+
+  ytApiPromise = new Promise((resolve) => {
+    const previous = window.onYouTubeIframeAPIReady
+    window.onYouTubeIframeAPIReady = () => {
+      previous?.()
+      if (window.YT?.Player) resolve(window.YT)
+    }
+    const script = document.createElement('script')
+    script.src = YT_API_SRC
+    document.head.appendChild(script)
+  })
+  return ytApiPromise
+}
 
 /**
  * Vista TV: reproduce la cola de YouTube en pantalla completa.
  *
- * El avance se basa en el evento real de fin de YouTube (``ENDED``) y en saltar
- * cuando el video no puede reproducirse; NO corta por duración estimada (eso
- * cortaba canciones a mitad cuando la duración de YouTube venía mal o en 0).
- * Un watchdog detecta videos que se quedan en "Ver en YouTube"/cargando y salta
- * a la siguiente canción de la cola o al AutoDJ, sin dejar la música parada.
+ * Usa la API oficial IFrame (no el iframe con postMessage crudo), que entrega
+ * de forma confiable el estado real (reproduciendo/fin), los errores de
+ * embedding y el tiempo actual. Así:
+ * - los errores ("Ver en YouTube", no embebible, eliminado) se saltan solos;
+ * - las canciones NO se cortan por duración estimada: se espera al fin real;
+ * - un watchdog salta solo si el video se queda trabado (sin avanzar).
  *
  * También puede correr embebida dentro del panel del dueño (``?panel=1``) para
  * que el panel reproduzca y avance cuando el bar no tiene TV física.
@@ -29,17 +95,16 @@ export function TVScreen() {
   const [snapshot, setSnapshot] = useState<TVSnapshot | null>(null)
   const [currentId, setCurrentId] = useState<number | null>(null)
   const [messageIndex, setMessageIndex] = useState(0)
-  // Siempre arranca en silencio: los navegadores bloquean el autoplay CON
-  // sonido hasta que el usuario interactúa una vez. En silencio el autoplay
-  // es siempre confiable.
+  // Empieza en silencio en la UI; el reproductor intenta sonar y, si el
+  // navegador lo permite, el chequeo de sonido actualiza a "sonido activado".
   const [muted, setMuted] = useState<boolean>(true)
+  const [playerReady, setPlayerReady] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
-  // 'sound' = intenta autoplay con sonido (kiosco configurado); 'muted' = el
-  // navegador lo bloqueó, se reproduce en silencio para que NUNCA se pare.
-  const [playMode, setPlayMode] = useState<'sound' | 'muted'>('sound')
 
-  // Modo embebido: la TV se carga dentro del panel del dueño (iframe) para que
-  // el panel también reproduzca/avance cuando no hay una TV física.
+  // Slug del bar: /tv/<slug>
+  const slug = window.location.pathname.split('/')[2] ?? ''
+
+  // Modo embebido: la TV se carga dentro del panel del dueño (iframe).
   const params = new URLSearchParams(window.location.search)
   const embedded = window.self !== window.top || params.get('panel') === '1'
   const mini = params.get('mini') === '1'
@@ -48,30 +113,55 @@ export function TVScreen() {
   const queueRef = useRef<QueueItem[]>([])
   const advancingRef = useRef(false)
   const autodjRef = useRef(false)
-  const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const autodjRetryRef = useRef(false)
+  const autodjRetryCountRef = useRef(0)
   const mutedRef = useRef(muted)
+
+  // Reproductor oficial de YouTube.
+  const playerContainerRef = useRef<HTMLDivElement | null>(null)
+  const playerRef = useRef<YTPlayer | null>(null)
+  const playerReadyRef = useRef(false)
+  const creatingPlayerRef = useRef(false)
+  const pendingVideoIdRef = useRef<string | null>(null)
+  const pendingStartRef = useRef<number>(0)
+
   // ¿El usuario ya interactuó (tocó "Activar sonido") en esta carga de página?
-  // Solo entonces se puede desmutear sin que el navegador pause el video.
   const activatedRef = useRef(false)
-  // Temporizador que comprueba si arrancó con sonido (si no, cae a silencio).
   const soundCheckRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // Estado actual del reproductor (se actualiza con onStateChange).
+
+  // Timers del watchdog.
   const playerStateRef = useRef<number>(PLAYER_UNSTARTED)
-  // Cuándo empezó a cargar la canción y cuándo se vio por última vez en PLAYING.
   const loadAtRef = useRef<number>(Date.now())
   const lastPlayingAtRef = useRef<number>(0)
-  // Anti-duplicado del salto por error para la misma canción.
+  const lastCurrentTimeRef = useRef<number>(-1)
   const lastErroredRef = useRef<{ id: number; at: number } | null>(null)
+
   // ID de esta pestaña de TV: evita que el cierre de una TV vieja borre la
-  // presencia de una TV nueva (dos pantallas, recargas, etc.).
+  // presencia de una TV nueva.
   const sessionIdRef = useRef<string>(
     typeof crypto !== 'undefined' && 'randomUUID' in crypto
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
   )
 
-  // Extrae el slug de la URL: /tv/<slug>
-  const slug = window.location.pathname.split('/')[2] ?? ''
+  const current =
+    snapshot?.queue.find((item) => item.id === currentId) ?? snapshot?.playing ?? null
+  const upcoming = snapshot?.queue.filter((item) => item.id !== currentId) ?? []
+  const videoId = current?.playlist_item.youtube_id ?? null
+  const videoIdRef = useRef<string | null>(null)
+  videoIdRef.current = videoId
+
+  // Reanuda en el segundo en que va la canción (importante al pasar de la TV
+  // al mini reproductor del panel o al recargar la página).
+  const startedAtMs = current?.started_at ? Date.parse(current.started_at) : Number.NaN
+  const elapsedSeconds = Number.isFinite(startedAtMs)
+    ? Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000))
+    : 0
+  // Solo reanuda si la canción llevaba varios segundos sonando (recarga o
+  // traspaso TV→panel). Para una canción nueva arranca desde el inicio.
+  const startSeconds = elapsedSeconds > 5 ? elapsedSeconds : 0
+  const startSecondsRef = useRef(0)
+  startSecondsRef.current = startSeconds
 
   useEffect(() => {
     queueRef.current = snapshot?.queue ?? []
@@ -81,42 +171,51 @@ export function TVScreen() {
     mutedRef.current = muted
   }, [muted])
 
-  /** Envía un comando al reproductor de YouTube vía postMessage. */
-  const sendCommand = (func: string, args: unknown[] = []) => {
-    const iframe = iframeRef.current
-    if (iframe?.contentWindow) {
-      iframe.contentWindow.postMessage(
-        JSON.stringify({ event: 'command', func, args }),
-        '*',
-      )
-    }
-  }
+  /** Mantiene el estado del botón sincronizado con el Fullscreen API. */
+  useEffect(() => {
+    const onChange = () => setIsFullscreen(Boolean(document.fullscreenElement))
+    document.addEventListener('fullscreenchange', onChange)
+    return () => document.removeEventListener('fullscreenchange', onChange)
+  }, [])
 
   /**
-   * Si al intentar activar el sonido el navegador bloquea el autoplay (el
-   * video se pausa), vuelve a silencio para que la canción NUNCA se quede
-   * detenida (y el watchdog no la confunda con un video roto).
+   * Si al intentar sonar el navegador bloquea el autoplay (el video se pausa),
+   * vuelve a silencio para que la música NUNCA se detenga.
    */
   const armSoundFallback = () => {
     if (soundCheckRef.current) clearTimeout(soundCheckRef.current)
     soundCheckRef.current = setTimeout(() => {
-      if (playerStateRef.current !== PLAYER_PLAYING) {
-        setPlayMode('muted')
+      const player = playerRef.current
+      if (!player) return
+      if (player.getPlayerState() !== PLAYER_PLAYING) {
+        player.mute()
+        player.playVideo()
+        setMuted(true)
+      } else {
+        setMuted(false)
       }
-    }, 4000)
+    }, SOUND_FALLBACK_MS)
   }
 
-  /** Activa o silencia el sonido. Activar cuenta como interacción del usuario. */
+  /** Activa el sonido (siempre dentro de un gesto del usuario). */
+  const activateSound = () => {
+    const player = playerRef.current
+    activatedRef.current = true
+    if (!player) return
+    player.unMute()
+    player.playVideo()
+    setMuted(false)
+    armSoundFallback()
+  }
+
+  /** Activa o silencia el sonido. */
   const toggleMute = () => {
-    if (muted) {
-      // El clic da la "activación de usuario" necesaria para sonar.
-      activatedRef.current = true
-      sendCommand('unMute')
-      sendCommand('playVideo')
-      setMuted(false)
-      armSoundFallback()
+    const player = playerRef.current
+    if (!player) return
+    if (mutedRef.current) {
+      activateSound()
     } else {
-      sendCommand('mute')
+      player.mute()
       setMuted(true)
     }
   }
@@ -130,23 +229,12 @@ export function TVScreen() {
     }
   }
 
-  // Mantiene el estado del botón sincronizado con el Fullscreen API.
-  useEffect(() => {
-    const onChange = () => setIsFullscreen(Boolean(document.fullscreenElement))
-    document.addEventListener('fullscreenchange', onChange)
-    return () => document.removeEventListener('fullscreenchange', onChange)
-  }, [])
-
   // Cualquier primer clic/tap/tecla en la página activa el sonido (el navegador
   // exige un gesto una vez). Así no hay que buscar el botón.
   useEffect(() => {
     const activate = () => {
       if (activatedRef.current) return
-      activatedRef.current = true
-      sendCommand('unMute')
-      sendCommand('playVideo')
-      setMuted(false)
-      armSoundFallback()
+      activateSound()
     }
     window.addEventListener('pointerdown', activate, { once: true })
     window.addEventListener('keydown', activate, { once: true })
@@ -157,62 +245,66 @@ export function TVScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  /**
-   * Al cargar un video nuevo: fuerza el arranque y restaura el sonido.
-   *
-   * YouTube a veces ignora `autoplay=1` al cambiar de video (sobre todo si la
-   * pestaña perdió el foco), así que además del parámetro enviamos el comando
-   * `playVideo` varias veces, por si el reproductor tarda en estar listo.
-   */
-  const handleIframeLoad = () => {
-    playerStateRef.current = PLAYER_UNSTARTED
+  /** Marca el inicio de la canción actual para el watchdog. */
+  const markStart = (_item?: QueueItem) => {
+    autodjRetryCountRef.current = 0
     loadAtRef.current = Date.now()
     lastPlayingAtRef.current = 0
-    // Fuerza el arranque con varios reintentos.
-    for (const delay of [300, 900, 1600, 2600]) {
-      setTimeout(() => sendCommand('playVideo'), delay)
-    }
-    // Desmutear si el usuario ya interactuó (su clic da la activación necesaria).
-    if (!mutedRef.current && activatedRef.current) {
-      for (const delay of [500, 1200, 2000]) {
-        setTimeout(() => sendCommand('unMute'), delay)
-      }
-    }
-
-    // Si intentamos con sonido y a los 4s no está reproduciendo, el navegador
-    // bloqueó el audio: caemos a silencio para que la música NUNCA se quede
-    // sin arrancar. (Si el navegador permite autoplay con sonido, no se dispara.)
-    armSoundFallback()
-  }
-
-  /** Marca el inicio de la canción actual para el watchdog de arranque. */
-  const markStart = (_item: QueueItem) => {
-    loadAtRef.current = Date.now()
-    lastPlayingAtRef.current = 0
+    lastCurrentTimeRef.current = -1
     playerStateRef.current = PLAYER_UNSTARTED
     lastErroredRef.current = null
   }
 
   /** Pide al AutoDJ una canción del género del bar cuando la cola queda vacía. */
   const triggerAutoDJ = () => {
-    if (autodjRef.current) return
+    if (autodjRef.current) {
+      // Ya hay una búsqueda en curso: pide reintentar al terminar.
+      autodjRetryRef.current = true
+      return
+    }
     autodjRef.current = true
+    const retryRequested = autodjRetryRef.current
+    autodjRetryRef.current = false
+
     void api<TVSnapshot>(`/client/${slug}/autodj/`, { method: 'POST' })
       .then((generated) => {
         autodjRef.current = false
         setSnapshot(generated)
         if (generated.playing) {
+          autodjRetryCountRef.current = 0
           currentIdRef.current = generated.playing.id
           setCurrentId(generated.playing.id)
           markStart(generated.playing)
+          return
+        }
+
+        // Sin canción y sin cola: reintenta unas veces (YouTube puede estar
+        // limitado o el circuito abierto) para no quedarse en "Cola vacía".
+        const queue = generated.queue ?? []
+        if (queue.length === 0 && (retryRequested || autodjRetryCountRef.current < 4)) {
+          autodjRetryCountRef.current += 1
+          setTimeout(() => {
+            if (currentIdRef.current === null) triggerAutoDJRef.current()
+          }, 2500)
         }
       })
       .catch(() => {
         autodjRef.current = false
+        if (autodjRetryCountRef.current < 4) {
+          autodjRetryCountRef.current += 1
+          setTimeout(() => {
+            if (currentIdRef.current === null) triggerAutoDJRef.current()
+          }, 3000)
+        }
       })
   }
 
-  /** Avanza a la siguiente canción de la cola (con guarda anti-doble). */
+  /**
+   * Avanza a la siguiente canción de la cola (con guarda anti-doble).
+   *
+   * Si el ítem actual ya no está en la cola (otra pestaña avanzó o el backend
+   * lo marcó), retoma la primera canción aprobada en espera.
+   */
   const advance = () => {
     if (advancingRef.current) return
     advancingRef.current = true
@@ -224,8 +316,6 @@ export function TVScreen() {
     const idx = queue.findIndex((item) => item.id === currentIdRef.current)
     const next =
       (idx >= 0 ? queue[idx + 1] : undefined) ??
-      // Si el ítem actual ya no está en la cola (otra pestaña avanzó o el
-      // backend lo marcó), retoma la primera canción aprobada en espera.
       queue.find((item) => item.id !== currentIdRef.current && item.status === 'approved')
 
     if (next) {
@@ -255,10 +345,8 @@ export function TVScreen() {
   /**
    * Salta la canción actual cuando YouTube no la puede reproducir.
    *
-   * Usa ``advance()`` (no ``triggerAutoDJ()``) para primero intentar la
-   * siguiente canción de la cola; si no hay, ``advance()`` marca como
-   * reproducida y pide una nueva al AutoDJ. Así el error nunca deja la música
-   * detenida aunque haya canciones aprobadas esperando.
+   * Reporta el video roto al backend (lo marca como reproducido y lo excluye
+   * unos días) y luego intenta la siguiente de la cola; si no hay, AutoDJ.
    */
   const skipErrored = (errorCode?: number) => {
     const erroredId = currentIdRef.current
@@ -268,14 +356,11 @@ export function TVScreen() {
     if (last && last.id === erroredId && Date.now() - last.at < 1500) return
     lastErroredRef.current = { id: erroredId, at: Date.now() }
 
-    // Reporta el video roto al backend: lo marca como reproducido y lo excluye
-    // unos días para que el AutoDJ/buscador no lo vuelvan a ofrecer.
     const codeQuery = errorCode ? `?code=${errorCode}` : ''
     void api(`/client/${slug}/error/${erroredId}/${codeQuery}`, { method: 'POST' }).catch(
       () => {},
     )
 
-    // Evita que el guard de 1.5s de `advance` bloquee errores consecutivos.
     advancingRef.current = false
     advanceRef.current()
   }
@@ -283,152 +368,164 @@ export function TVScreen() {
   const skipErroredRef = useRef(skipErrored)
   skipErroredRef.current = skipErrored
 
-  // Detecta fin del video y errores de YouTube (postMessage).
+  /**
+   * Crea el reproductor oficial de YouTube (una sola vez) cuando ya hay una
+   * canción. A partir de ahí, los cambios de canción usan ``loadVideoById``.
+   */
+  const ensurePlayer = () => {
+    if (playerRef.current || creatingPlayerRef.current) return
+    const initialId = videoIdRef.current
+    if (!initialId) return
+
+    creatingPlayerRef.current = true
+    void loadYouTubeApi().then((YT) => {
+      creatingPlayerRef.current = false
+      if (playerRef.current) return
+      const latestId = videoIdRef.current
+      if (!latestId) return
+      const container = playerContainerRef.current
+      if (!container) return
+
+      const element = document.createElement('div')
+      element.className = 'yt-player-el'
+      container.appendChild(element)
+
+      // Se crea vacío y en onReady se carga la canción con el segundo exacto
+      // (reanuda al pasar de la TV al mini reproductor o al recargar).
+      pendingVideoIdRef.current = latestId
+      pendingStartRef.current = startSecondsRef.current
+
+      const player = new YT.Player(element, {
+        width: '100%',
+        height: '100%',
+        playerVars: {
+          autoplay: 1,
+          mute: 0, // intenta sonar; si el navegador lo bloquea, cae a silencio
+          playsinline: 1,
+          rel: 0,
+          controls: 0,
+          disablekb: 1,
+          iv_load_policy: 3,
+          modestbranding: 1,
+          enablejsapi: 1,
+          origin: window.location.origin,
+        },
+        events: {
+          onReady: (event) => {
+            if (playerRef.current && playerRef.current !== event.target) return
+            playerReadyRef.current = true
+            setPlayerReady(true)
+
+            const pending = pendingVideoIdRef.current ?? videoIdRef.current
+            const startAt = pendingStartRef.current
+            pendingVideoIdRef.current = null
+            if (pending) {
+              event.target.loadVideoById({ videoId: pending, startSeconds: startAt })
+              markStart()
+            }
+
+            event.target.playVideo()
+            if (activatedRef.current) {
+              event.target.unMute()
+              setMuted(false)
+            }
+            armSoundFallback()
+          },
+          onStateChange: (event) => {
+            if (playerRef.current && playerRef.current !== event.target) return
+            const state = event.data
+            playerStateRef.current = state
+            if (state === PLAYER_PLAYING) {
+              lastPlayingAtRef.current = Date.now()
+              lastCurrentTimeRef.current = event.target.getCurrentTime()
+            }
+            if (state === PLAYER_ENDED) {
+              advanceRef.current()
+            }
+          },
+          onError: (event) => {
+            if (playerRef.current && playerRef.current !== event.target) return
+            skipErroredRef.current(event.data)
+          },
+        },
+      })
+      playerRef.current = player
+    })
+  }
+
+  // Carga la canción cuando cambia la actual.
+  useEffect(() => {
+    const player = playerRef.current
+    if (!videoId) {
+      pendingVideoIdRef.current = null
+      pendingStartRef.current = 0
+      if (player && playerReadyRef.current) player.stopVideo()
+      return
+    }
+
+    if (player && playerReadyRef.current) {
+      player.loadVideoById({ videoId, startSeconds })
+      markStart()
+    } else {
+      pendingVideoIdRef.current = videoId
+      pendingStartRef.current = startSeconds
+      ensurePlayer()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [videoId])
+
+  // Limpieza del reproductor al desmontar.
+  useEffect(() => {
+    const container = playerContainerRef.current
+    return () => {
+      if (soundCheckRef.current) clearTimeout(soundCheckRef.current)
+      creatingPlayerRef.current = false
+      playerRef.current?.destroy()
+      playerRef.current = null
+      playerReadyRef.current = false
+      if (container) container.innerHTML = ''
+    }
+  }, [])
+
+  // Comandos del dashboard cuando la TV corre embebida en el panel.
   useEffect(() => {
     const handler = (event: MessageEvent) => {
-      let data: unknown = event.data
-      if (typeof data === 'string') {
-        try {
-          data = JSON.parse(data)
-        } catch {
-          return
-        }
-      }
-      if (!data || typeof data !== 'object') return
+      const data = event.data as
+        | { type?: string; command?: string; on?: boolean }
+        | null
+      if (!data || typeof data !== 'object' || data.type !== 'mf-player-command') return
+      const player = playerRef.current
+      if (!player) return
 
-      // Comandos del dashboard cuando la TV corre embebida en el panel.
-      const command = data as { type?: string; command?: string; on?: boolean }
-      if (command.type === 'mf-player-command') {
-        if (command.command === 'set-sound') {
-          if (command.on) {
-            activatedRef.current = true
-            sendCommand('unMute')
-            sendCommand('playVideo')
-            setMuted(false)
-            armSoundFallback()
-          } else {
-            sendCommand('mute')
-            setMuted(true)
-          }
-        } else if (command.command === 'play') {
-          sendCommand('playVideo')
-        } else if (command.command === 'pause') {
-          sendCommand('pauseVideo')
+      if (data.command === 'set-sound') {
+        if (data.on) {
+          activateSound()
+        } else {
+          player.mute()
+          setMuted(true)
         }
-        return
-      }
-
-      // Formato clásico del iframe (`{"event":"onStateChange","info":1}`) y
-      // formato nuevo (`{"info":{"eventType":"...","eventArgs":...}}`). Se
-      // soportan ambos para que el salto por error y el fin real funcionen en
-      // cualquier versión del reproductor de YouTube.
-      const legacy = data as { event?: string; info?: unknown }
-      if (legacy.event === 'onStateChange' && typeof legacy.info === 'number') {
-        const state = legacy.info
-        playerStateRef.current = state
-        if (state === PLAYER_PLAYING) {
-          lastPlayingAtRef.current = Date.now()
-        }
-        if (state === PLAYER_ENDED) {
-          advanceRef.current()
-        }
-        return
-      }
-      if (legacy.event === 'onError') {
-        skipErroredRef.current(
-          typeof legacy.info === 'number' ? legacy.info : undefined,
-        )
-        return
-      }
-
-      const info = (
-        data as {
-          info?: {
-            eventType?: string
-            eventArgs?: { playerState?: number; data?: number }
-          }
-        }
-      ).info
-      if (!info || typeof info !== 'object') return
-
-      if (info.eventType === 'onStateChange') {
-        const state = info.eventArgs?.playerState ?? PLAYER_UNSTARTED
-        playerStateRef.current = state
-        if (state === PLAYER_PLAYING) {
-          lastPlayingAtRef.current = Date.now()
-        }
-        if (state === PLAYER_ENDED) {
-          advanceRef.current()
-        }
-      }
-
-      // Error de YouTube (no embebible / eliminado / fallo del reproductor):
-      // salta a la siguiente de la cola o pide otra al AutoDJ.
-      if (info.eventType === 'onError') {
-        skipErroredRef.current(info.eventArgs?.data)
+      } else if (data.command === 'play') {
+        player.playVideo()
+      } else if (data.command === 'pause') {
+        player.pauseVideo()
       }
     }
     window.addEventListener('message', handler)
     return () => window.removeEventListener('message', handler)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug])
-
-  // Watchdog: NO corta por duración (eso cortaba canciones a mitad cuando la
-  // duración venía mal o en 0). Solo salta si el video no logra reproducirse o
-  // se queda trabado. El fin real lo informa YouTube con el evento ENDED.
-  useEffect(() => {
-    const interval = setInterval(() => {
-      if (currentIdRef.current === null) return
-
-      const state = playerStateRef.current
-      if (state === PLAYER_ENDED) {
-        advanceRef.current()
-        return
-      }
-
-      if (state === PLAYER_PLAYING) {
-        lastPlayingAtRef.current = Date.now()
-        return
-      }
-
-      // En segundo plano no saltamos: el navegador puede pausar el video y no
-      // queremos cortar la canción. Al volver a la pestaña se reanuda.
-      if (document.visibilityState !== 'visible') return
-
-      // Si nunca arrancó (o se quedó cargando), se considera trabado/error.
-      const since = lastPlayingAtRef.current || loadAtRef.current
-      if (Date.now() - since >= START_STALL_MS) {
-        skipErroredRef.current()
-        return
-      }
-
-      // Autorrecuperación: si debería estar sonando y no lo está, reintenta.
-      sendCommand('playVideo')
-    }, HEARTBEAT_MS)
-    return () => clearInterval(interval)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Al volver a la pestaña, si la canción ya terminó avanza; si no, reanuda y
-  // da margen al watchdog (no queremos saltar por el tiempo en segundo plano).
+  // Avisa al backend cuando se cierra la TV real, para que el panel tome el
+  // relevo sin esperar a que expire la presencia (180s).
   useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState !== 'visible') return
-      if (currentIdRef.current === null) return
-      if (playerStateRef.current === PLAYER_ENDED) {
-        advanceRef.current()
-        return
-      }
-      lastPlayingAtRef.current = Date.now()
-      sendCommand('playVideo')
-    }
-    document.addEventListener('visibilitychange', onVisible)
-    return () => document.removeEventListener('visibilitychange', onVisible)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+    if (embedded) return
+    const onHide = () => notifyTVClosed(slug, sessionIdRef.current)
+    window.addEventListener('pagehide', onHide)
+    return () => window.removeEventListener('pagehide', onHide)
+  }, [slug, embedded])
 
   // La TV real registra presencia (con un id de sesión); el reproductor
-  // embebido del panel no (así no se bloquea a sí mismo). Ver `ClientTVView`.
+  // embebido del panel no (así no se bloquea a sí mismo).
   const tvQuery = embedded
     ? '?panel=1'
     : `?sid=${encodeURIComponent(sessionIdRef.current)}`
@@ -448,21 +545,27 @@ export function TVScreen() {
         }
         autodjRef.current = false
       } else if (data.queue.length > 0) {
-        const currentStillQueued = data.queue.some((item) => item.id === currentIdRef.current)
+        const currentStillQueued = data.queue.some(
+          (item) => item.id === currentIdRef.current,
+        )
         if (currentIdRef.current === null || !currentStillQueued) {
-          const first = data.queue.find((item) => item.status === 'approved') ?? data.queue[0]
+          const first =
+            data.queue.find((item) => item.status === 'approved') ?? data.queue[0]
           currentIdRef.current = first.id
           setCurrentId(first.id)
-          void api(`/client/${slug}/playing/${first.id}/`, { method: 'POST' }).catch(() => {})
+          void api(`/client/${slug}/playing/${first.id}/`, { method: 'POST' }).catch(
+            () => {},
+          )
           markStart(first)
         }
         autodjRef.current = false
       } else if (currentIdRef.current === null) {
         triggerAutoDJ()
       } else {
-        // No hay reproducción ni cola: la canción local ya no está activa.
-        currentIdRef.current = null
-        setCurrentId(null)
+        // El backend no tiene playing ni cola, pero la canción local sigue
+        // sonando (p. ej. el AutoDJ está buscando o hubo una transición desde
+        // otra pestaña). NO cortamos lo que se está oyendo: pedimos AutoDJ y
+        // dejamos que el WebSocket/resultado cambie la canción cuando llegue.
         triggerAutoDJ()
       }
     } catch {
@@ -472,23 +575,12 @@ export function TVScreen() {
 
   useEffect(() => {
     void load(true)
-    // Polling de respaldo (60s); la actualización en tiempo real es por WS.
-    const interval = setInterval(() => void load(false), 60000)
-    return () => {
-      clearInterval(interval)
-      if (soundCheckRef.current) clearTimeout(soundCheckRef.current)
-    }
+    // Polling de respaldo (20s); la actualización en tiempo real es por WS.
+    // También mantiene fresca la presencia de la TV para el panel.
+    const interval = setInterval(() => void load(false), 20000)
+    return () => clearInterval(interval)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-
-  // Avisa al backend cuando se cierra la TV real, para que el panel pueda
-  // tomar el relevo sin esperar a que expire la presencia (180s).
-  useEffect(() => {
-    if (embedded) return
-    const onHide = () => notifyTVClosed(slug, sessionIdRef.current)
-    window.addEventListener('pagehide', onHide)
-    return () => window.removeEventListener('pagehide', onHide)
-  }, [slug, embedded])
 
   // WebSocket: actualiza cola y canción actual en tiempo real.
   useEffect(() => {
@@ -502,7 +594,11 @@ export function TVScreen() {
       } catch {
         return
       }
-      const msg = data as { type?: string; queue?: TVSnapshot['queue']; playing?: TVSnapshot['playing'] }
+      const msg = data as {
+        type?: string
+        queue?: TVSnapshot['queue']
+        playing?: TVSnapshot['playing']
+      }
       if (msg.type !== 'queue.updated') return
 
       setSnapshot((prev) =>
@@ -532,6 +628,81 @@ export function TVScreen() {
     return () => socket.close()
   }, [slug])
 
+  // Watchdog: NO corta por duración. Usa el estado/tiempo real del reproductor
+  // y solo salta si el video no avanza (error trabado, "Ver en YouTube", etc.).
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (currentIdRef.current === null) return
+      const player = playerRef.current
+      if (!player || !playerReadyRef.current) {
+        // La API de YouTube no cargó o el jugador no está listo: si pasa el
+        // tiempo, se trata como error para no dejar la pantalla congelada.
+        if (
+          document.visibilityState === 'visible' &&
+          Date.now() - loadAtRef.current >= START_STALL_MS
+        ) {
+          skipErroredRef.current()
+        }
+        return
+      }
+
+      const state = player.getPlayerState()
+      playerStateRef.current = state
+
+      if (state === PLAYER_ENDED) {
+        advanceRef.current()
+        return
+      }
+
+      if (state === PLAYER_PLAYING) {
+        const currentTime = player.getCurrentTime()
+        if (currentTime !== lastCurrentTimeRef.current) {
+          lastCurrentTimeRef.current = currentTime
+          lastPlayingAtRef.current = Date.now()
+        } else if (Date.now() - lastPlayingAtRef.current >= START_STALL_MS) {
+          skipErroredRef.current()
+        }
+        return
+      }
+
+      // En segundo plano no saltamos: el navegador puede pausar el video y no
+      // queremos cortar la canción. Al volver a la pestaña se reanuda.
+      if (document.visibilityState !== 'visible') return
+
+      const since = lastPlayingAtRef.current || loadAtRef.current
+      if (Date.now() - since >= START_STALL_MS) {
+        skipErroredRef.current()
+        return
+      }
+
+      // Autorrecuperación: si debería estar sonando y no lo está, reintenta.
+      player.playVideo()
+    }, HEARTBEAT_MS)
+    return () => clearInterval(interval)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Al volver a la pestaña, si la canción ya terminó avanza; si no, reanuda y
+  // da margen al watchdog (no queremos saltar por el tiempo en segundo plano).
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      if (currentIdRef.current === null) return
+      const player = playerRef.current
+      if (!player || !playerReadyRef.current) return
+      if (player.getPlayerState() === PLAYER_ENDED) {
+        advanceRef.current()
+        return
+      }
+      lastPlayingAtRef.current = Date.now()
+      lastCurrentTimeRef.current = player.getCurrentTime()
+      player.playVideo()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   // Rotación de mensajes de marketing (uno a la vez, cada 6 segundos).
   const messages = snapshot?.messages ?? []
   useEffect(() => {
@@ -543,30 +714,18 @@ export function TVScreen() {
     return () => clearInterval(interval)
   }, [messages.length])
 
-  const current = snapshot?.queue.find((item) => item.id === currentId) ?? snapshot?.playing ?? null
-  const upcoming = snapshot?.queue.filter((item) => item.id !== currentId) ?? []
-  const videoId = current?.playlist_item.youtube_id
-  const embedUrl = videoId
-    ? `https://www.youtube.com/embed/${videoId}?autoplay=1${playMode === 'muted' ? '&mute=1' : ''}&playsinline=1&rel=0&controls=0&disablekb=1&iv_load_policy=3&modestbranding=1&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`
-    : null
-
   return (
     <div className={`tv${mini ? ' tv-mini' : ''}`}>
       <div className="player">
-        {embedUrl ? (
-          <iframe
-            key={current?.id}
-            ref={iframeRef}
-            src={embedUrl}
-            title="YouTube player"
-            allow="autoplay; encrypted-media; fullscreen"
-            allowFullScreen
-            onLoad={handleIframeLoad}
-          />
-        ) : (
+        <div ref={playerContainerRef} className="yt-host" />
+        {(!videoId || !playerReady) && (
           <div className="empty-tv">
             <img src="/logo-solo.png" alt="MusicFlow" className="tv-logo" />
-            <p>Cola vacía · esperando canciones…</p>
+            <p>
+              {videoId
+                ? 'Cargando canción…'
+                : 'Cola vacía · esperando canciones…'}
+            </p>
           </div>
         )}
       </div>
