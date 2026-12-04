@@ -115,6 +115,7 @@ export function TVScreen() {
   const autodjRef = useRef(false)
   const autodjRetryRef = useRef(false)
   const autodjRetryCountRef = useRef(0)
+  const blockedRef = useRef(false)
   const mutedRef = useRef(muted)
 
   // Reproductor oficial de YouTube.
@@ -147,6 +148,7 @@ export function TVScreen() {
   const current =
     snapshot?.queue.find((item) => item.id === currentId) ?? snapshot?.playing ?? null
   const upcoming = snapshot?.queue.filter((item) => item.id !== currentId) ?? []
+  const blocked = Boolean(snapshot?.access?.blocked)
   const videoId = current?.playlist_item.youtube_id ?? null
   const videoIdRef = useRef<string | null>(null)
   videoIdRef.current = videoId
@@ -257,6 +259,8 @@ export function TVScreen() {
 
   /** Pide al AutoDJ una canción del género del bar cuando la cola queda vacía. */
   const triggerAutoDJ = () => {
+    // Bar suspendido por pago: no tiene sentido pedir canciones (402).
+    if (blockedRef.current) return
     if (autodjRef.current) {
       // Ya hay una búsqueda en curso: pide reintentar al terminar.
       autodjRetryRef.current = true
@@ -536,6 +540,7 @@ export function TVScreen() {
     try {
       const data = await api<TVSnapshot>(tvSnapshotPath)
       setSnapshot(data)
+      blockedRef.current = Boolean(data.access?.blocked)
 
       if (data.playing) {
         if (data.playing.id !== currentIdRef.current) {
@@ -722,9 +727,11 @@ export function TVScreen() {
           <div className="empty-tv">
             <img src="/logo-solo.png" alt="MusicFlow" className="tv-logo" />
             <p>
-              {videoId
-                ? 'Cargando canción…'
-                : 'Cola vacía · esperando canciones…'}
+              {blocked
+                ? 'Servicio suspendido por falta de pago · contacta al administrador'
+                : videoId
+                  ? 'Cargando canción…'
+                  : 'Cola vacía · esperando canciones…'}
             </p>
           </div>
         )}
@@ -752,7 +759,11 @@ export function TVScreen() {
               </div>
             </>
           ) : (
-            <div className="label">Cola vacía · esperando canciones…</div>
+            <div className="label">
+              {blocked
+                ? 'Servicio suspendido por falta de pago'
+                : 'Cola vacía · esperando canciones…'}
+            </div>
           )}
           <div className="controls">
             <button className="mute-btn" onClick={toggleMute}>

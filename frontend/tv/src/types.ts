@@ -26,5 +26,13 @@ export interface TVSnapshot {
   playing: QueueItem | null
   queue: QueueItem[]
   messages: DisplayMessage[]
+  access?: {
+    blocked?: boolean
+    access_status?: string
+    days_until_due?: number | null
+    next_billing_date?: string | null
+    subscription_status?: string
+    enforced?: boolean
+  } | null
 }
 
