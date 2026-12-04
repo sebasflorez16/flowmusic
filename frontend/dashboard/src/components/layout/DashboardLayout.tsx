@@ -1,5 +1,6 @@
 import { Outlet, useLocation } from 'react-router-dom'
 
+import { PlayerBar } from '@/components/dashboard/PlayerBar'
 import { Header } from '@/components/layout/Header'
 import { Sidebar } from '@/components/layout/Sidebar'
 
@@ -29,9 +30,10 @@ export function DashboardLayout() {
       <Sidebar />
       <div className="flex flex-1 flex-col">
         <Header title={title} />
-        <main className="flex-1 p-6">
+        <main className="flex-1 p-6 pb-64">
           <Outlet />
         </main>
+        <PlayerBar />
       </div>
     </div>
   )

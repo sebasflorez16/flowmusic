@@ -9,7 +9,10 @@ from apps.tenants.music.client_views import (
     ClientRequestView,
     ClientSearchView,
     ClientTableDetailView,
+    ClientTVClosedView,
+    ClientTVPresenceView,
     ClientTVView,
+    ClientVideoErrorView,
 )
 from apps.tenants.music.views import (
     PlaylistEnqueueView,
@@ -46,6 +49,17 @@ urlpatterns = [
     path("client/<slug:slug>/table/<str:qr_hash>/", ClientTableDetailView.as_view(), name="client-table"),
     path("client/<slug:slug>/request/", ClientRequestView.as_view(), name="client-request"),
     path("client/<slug:slug>/tv/", ClientTVView.as_view(), name="client-tv"),
+    path("client/<slug:slug>/tv-closed/", ClientTVClosedView.as_view(), name="client-tv-closed"),
+    path(
+        "client/<slug:slug>/error/<int:pk>/",
+        ClientVideoErrorView.as_view(),
+        name="client-video-error",
+    ),
+    path(
+        "client/<slug:slug>/player-presence/",
+        ClientTVPresenceView.as_view(),
+        name="client-player-presence",
+    ),
     path("client/<slug:slug>/playing/<int:pk>/", ClientPlayingView.as_view(), name="client-playing"),
     path("client/<slug:slug>/played/<int:pk>/", ClientMarkPlayedView.as_view(), name="client-played"),
     path("client/<slug:slug>/autodj/", ClientAutoDJView.as_view(), name="client-autodj"),

@@ -98,7 +98,11 @@ export function TableView() {
     debounceRef.current = setTimeout(async () => {
       setSearching(true)
       try {
-        setResults(await api<YouTubeResult[]>(`/client/search/?q=${encodeURIComponent(q)}`))
+        setResults(
+          await api<YouTubeResult[]>(
+            `/client/search/?q=${encodeURIComponent(q)}&slug=${encodeURIComponent(slug)}`,
+          ),
+        )
       } catch {
         setResults([])
       } finally {

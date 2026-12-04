@@ -11,6 +11,7 @@ import random
 from datetime import timedelta
 
 from django.conf import settings
+from django.core.cache import cache
 from django.utils import timezone
 from django_tenants.utils import schema_context
 from rest_framework import permissions, status
@@ -42,6 +43,39 @@ ACTIVE_STATUSES = ("approved", "playing")
 # menores de 90 segundos (shorts/intros). Así el bar siempre suena con canciones.
 MIN_AUTODJ_DURATION = 90
 MAX_AUTODJ_DURATION = 600
+
+# Límites para canciones pedidas por clientes. Evita que un mix de 10 canciones
+# o un video de horas monopolice la cola (y suele fallar al embeber).
+MIN_REQUEST_DURATION = 45
+MAX_REQUEST_DURATION = 900
+
+# Títulos que casi siempre son compilaciones/mixes largos: se ocultan del
+# buscador del cliente y se rechazan como petición.
+BAD_REQUEST_TITLE_KEYWORDS = (
+    "mega mix",
+    "mix de ",
+    "1 hora",
+    "una hora",
+    "nonstop",
+    "non stop",
+    "compilado",
+    "recopilacion",
+    "recopilación",
+    "playlist",
+    "8 horas",
+    "10 horas",
+)
+
+# Presencia de la TV para que el panel sepa si debe reproducir en su pestaña.
+TV_PRESENCE_KEY = "tv_present:{tenant_id}"
+TV_PRESENCE_TTL = 180  # segundos
+
+# Videos que fallaron al reproducirse en esta TV/bar. Se excluyen del AutoDJ,
+# del buscador y de las peticiones por unos días para no repetir el error.
+BAD_VIDEO_KEY = "bad_video:{tenant_id}:{youtube_id}"
+BAD_VIDEO_TTL = 3 * 24 * 3600  # 3 días
+# Códigos de YouTube que indican un problema definitivo del video (no red).
+BAD_VIDEO_ERROR_CODES = {2, 100, 101, 150}
 
 # Variedad y rotación del AutoDJ: cuántas consultas se combinan por llamada y
 # cuántas canciones distintas deben sonar antes de poder repetir una. Esto evita
@@ -121,6 +155,76 @@ def _matches_genre(result: dict, genre: str) -> bool:
     return any(k in haystack for k in keywords)
 
 
+def _requestable_error(title: str, duration: int) -> str | None:
+    """Valida una canción pedida por un cliente.
+
+    Devuelve un mensaje de error legible o ``None`` si se puede pedir. Se
+    rechazan mixes/compilaciones largas y duraciones fuera de rango; las
+    canciones sin duración (0) se permiten para no bloquear catálogos viejos
+    (la TV ya no corta por duración, espera al final real del video).
+    """
+    title_l = (title or "").lower()
+    if any(keyword in title_l for keyword in BAD_REQUEST_TITLE_KEYWORDS):
+        return (
+            "Esa canción parece un mix/compilación larga. "
+            "Pide una canción individual, por favor."
+        )
+    if duration and (
+        duration < MIN_REQUEST_DURATION or duration > MAX_REQUEST_DURATION
+    ):
+        return (
+            f"La canción debe durar entre {MIN_REQUEST_DURATION} segundos "
+            f"y {MAX_REQUEST_DURATION // 60} minutos."
+        )
+    return None
+
+
+def _is_requestable_result(result: dict) -> bool:
+    """Filtra resultados de YouTube aptos para pedir desde la mesa.
+
+    Exige duración conocida y razonable, y descarta mixes/compilaciones por
+    título. Así el cliente no puede pedir videos que suelen fallar o durar
+    horas.
+    """
+    duration = result.get("duration_seconds", 0) or 0
+    if duration <= 0:
+        return False
+    if duration < MIN_REQUEST_DURATION or duration > MAX_REQUEST_DURATION:
+        return False
+    return _requestable_error(result.get("title", ""), duration) is None
+
+
+def _is_bad_video(tenant, youtube_id: str) -> bool:
+    """Indica si un video falló recientemente al reproducirse en este bar."""
+    return (
+        cache.get(
+            BAD_VIDEO_KEY.format(tenant_id=tenant.pk, youtube_id=youtube_id)
+        )
+        is not None
+    )
+
+
+def _first_good_local_item(tenant, recent_ids):
+    """Elige una canción del catálogo local evitando videos rotos y repetidos.
+
+    Se usa como respaldo cuando YouTube no responde (circuito abierto/sin red)
+    para que la música no se detenga. Prioriza las aprobadas para AutoDJ.
+    """
+    candidates = (
+        PlaylistItem.objects.exclude(youtube_id__in=recent_ids)
+        .order_by("-autodj_approved", "-play_count")[:80]
+    )
+    fallback = None
+    for item in candidates:
+        if _is_bad_video(tenant, item.youtube_id):
+            continue
+        if fallback is None:
+            fallback = item
+        if item.autodj_approved:
+            return item
+    return fallback
+
+
 def _autodj_queries(tenant) -> list[str]:
     """Consultas de búsqueda del AutoDJ según el género del bar.
 
@@ -176,6 +280,8 @@ def _collect_autodj_candidates(tenant) -> list[dict]:
             if not youtube_id or youtube_id in seen:
                 continue
             seen.add(youtube_id)
+            if _is_bad_video(tenant, youtube_id):
+                continue
             results.append(result)
     return results
 
@@ -286,11 +392,28 @@ class ClientSearchView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def get(self, request):
-        """Devuelve resultados de YouTube para la consulta ``q``, con caché."""
+        """Devuelve resultados de YouTube para la consulta ``q``, con caché.
+
+        Solo se devuelven canciones individuales con duración razonable; los
+        mixes/compilaciones largas se ocultan para evitar errores y monopolio
+        de la cola.
+        """
         query = request.query_params.get("q", "").strip()
         if not query:
             return Response([])
-        return Response(cached_search(query))
+
+        slug = request.query_params.get("slug", "").strip()
+        tenant = Tenant.objects.filter(slug=slug).first() if slug else None
+
+        results = cached_search(query)
+        filtered = [r for r in results if _is_requestable_result(r)]
+        if tenant is not None:
+            filtered = [
+                r
+                for r in filtered
+                if not _is_bad_video(tenant, r.get("youtube_id", ""))
+            ]
+        return Response(filtered)
 
 
 class ClientTableDetailView(APIView):
@@ -375,24 +498,52 @@ class ClientRequestView(APIView):
                     status=status.HTTP_402_PAYMENT_REQUIRED,
                 )
 
+            if _is_bad_video(tenant, youtube_id):
+                return Response(
+                    {
+                        "detail": (
+                            "Esa canción está presentando problemas de reproducción. "
+                            "Elige otra, por favor."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             try:
                 table = Table.objects.get(qr_hash=qr_hash)
             except Table.DoesNotExist:
                 return Response({"detail": "Mesa no encontrada."}, status=status.HTTP_404_NOT_FOUND)
 
+            title = str(request.data.get("title", "") or "")
+            try:
+                duration = int(request.data.get("duration_seconds") or 0)
+            except (TypeError, ValueError):
+                duration = 0
+
+            request_error = _requestable_error(title, duration)
+            if request_error:
+                return Response(
+                    {"detail": request_error},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             try:
                 playlist_item, _ = PlaylistItem.objects.get_or_create(
                     youtube_id=youtube_id,
                     defaults={
-                        "title": request.data.get("title", ""),
+                        "title": title,
                         "artist": request.data.get("artist", ""),
-                        "duration_seconds": request.data.get("duration_seconds", 0),
+                        "duration_seconds": duration,
                         "thumbnail_url": request.data.get(
                             "thumbnail_url",
                             f"https://i.ytimg.com/vi/{youtube_id}/hqdefault.jpg",
                         ),
                     },
                 )
+                # Completa la duración si el catálogo la tenía en cero.
+                if not playlist_item.duration_seconds and duration:
+                    playlist_item.duration_seconds = duration
+                    playlist_item.save(update_fields=["duration_seconds"])
             except Exception:
                 logger.warning("No se pudo registrar la canción pedida por QR", exc_info=True)
                 return Response(
@@ -458,6 +609,15 @@ class ClientTVView(APIView):
         with schema_context(tenant.schema_name):
             record_tenant_usage(tenant, "tv", throttle=60)
 
+            # Presencia de la TV real (no del reproductor embebido en el panel).
+            # El panel la consulta para no duplicar audio cuando hay TV.
+            if request.query_params.get("panel") != "1":
+                cache.set(
+                    TV_PRESENCE_KEY.format(tenant_id=tenant.pk),
+                    request.query_params.get("sid") or timezone.now().timestamp(),
+                    timeout=TV_PRESENCE_TTL,
+                )
+
             playing = QueueItem.objects.filter(status=QueueItem.Status.PLAYING).first()
             queue = QueueItem.objects.filter(status__in=ACTIVE_STATUSES).order_by("position")
             messages = active_messages()
@@ -471,6 +631,102 @@ class ClientTVView(APIView):
                     "messages": DisplayMessageSerializer(messages, many=True).data,
                 }
             )
+
+
+class ClientTVPresenceView(APIView):
+    """Indica si hay una TV real conectada para este bar.
+
+    El panel del dueño lo usa para decidir si reproduce la música en su propia
+    pestaña (cuando no hay TV) o si deja que la TV lo haga (evita audio doble).
+    """
+
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request, slug):
+        """Devuelve ``tv_present`` según el último latido de la TV."""
+        try:
+            tenant = Tenant.objects.get(slug=slug)
+        except Tenant.DoesNotExist:
+            return Response({"detail": "Bar no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+
+        present = cache.get(TV_PRESENCE_KEY.format(tenant_id=tenant.pk)) is not None
+        return Response({"tv_present": present})
+
+
+class ClientTVClosedView(APIView):
+    """Marca que la TV se cerró (beacon del navegador) para liberar el panel."""
+
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, slug):
+        """Elimina la presencia de la TV, solo si es la misma sesión.
+
+        El ``sid`` evita que el cierre de una pestaña vieja borre la presencia
+        de una TV nueva que se abrió después.
+        """
+        try:
+            tenant = Tenant.objects.get(slug=slug)
+        except Tenant.DoesNotExist:
+            return Response({"detail": "Bar no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+
+        key = TV_PRESENCE_KEY.format(tenant_id=tenant.pk)
+        sid = request.query_params.get("sid")
+        current = cache.get(key)
+        if sid and current is not None and str(current) != sid:
+            return Response({"ok": True, "stale": True})
+
+        cache.delete(key)
+        return Response({"ok": True})
+
+
+class ClientVideoErrorView(APIView):
+    """La TV reporta un video que no pudo reproducir.
+
+    Marca el ítem como reproducido y excluye el video temporalmente del AutoDJ,
+    del buscador y de las peticiones para no repetir el mismo error.
+    """
+
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, slug, pk):
+        """Marca el ítem como reproducido y (si aplica) bloquea el video."""
+        try:
+            tenant = Tenant.objects.get(slug=slug)
+        except Tenant.DoesNotExist:
+            return Response({"detail": "Bar no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            code = int(request.query_params.get("code") or request.data.get("code") or 0)
+        except (TypeError, ValueError):
+            code = 0
+
+        with schema_context(tenant.schema_name):
+            try:
+                item = QueueItem.objects.select_related("playlist_item").get(pk=pk)
+            except QueueItem.DoesNotExist:
+                return Response(
+                    {"detail": "Ítem no encontrado."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            item.status = QueueItem.Status.PLAYED
+            item.played_at = timezone.now()
+            item.save(update_fields=["status", "played_at"])
+
+            youtube_id = item.playlist_item.youtube_id
+            blacklisted = code == 0 or code in BAD_VIDEO_ERROR_CODES
+            if blacklisted and youtube_id:
+                cache.set(
+                    BAD_VIDEO_KEY.format(tenant_id=tenant.pk, youtube_id=youtube_id),
+                    1,
+                    timeout=BAD_VIDEO_TTL,
+                )
+
+            emit_queue_updated(slug, _tv_snapshot(tenant))
+            return Response({"ok": True, "blacklisted": blacklisted})
 
 
 class ClientAutoDJView(APIView):
@@ -555,19 +811,13 @@ class ClientAutoDJView(APIView):
                 # Respaldo: YouTube no dio nada (bloqueo/limitación/sin
                 # resultados). Reproducimos del catálogo local del bar —que se
                 # siembra por género— para que la música NUNCA se detenga.
-                recent_ids = recently_played_ids(hours=AUTODJ_REPEAT_HOURS)
-                base = PlaylistItem.objects.exclude(youtube_id__in=recent_ids)
-                playlist_item = (
-                    base.filter(autodj_approved=True).order_by("-play_count").first()
-                    or base.order_by("-play_count").first()
+                playlist_item = _first_good_local_item(
+                    tenant, recently_played_ids(hours=AUTODJ_REPEAT_HOURS)
                 )
                 if playlist_item is None:
                     # Catálogo local pequeño: relaja la ventana a 2 horas.
-                    recent_ids = recently_played_ids(hours=2)
-                    base = PlaylistItem.objects.exclude(youtube_id__in=recent_ids)
-                    playlist_item = (
-                        base.filter(autodj_approved=True).order_by("-play_count").first()
-                        or base.order_by("-play_count").first()
+                    playlist_item = _first_good_local_item(
+                        tenant, recently_played_ids(hours=2)
                     )
                 if playlist_item is None:
                     return Response(_tv_snapshot(tenant))

@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { api } from '@/lib/api'
 import type { PlaylistItem, YouTubeResult } from '@/lib/types'
+import { useAuth } from '@/stores/auth'
 import { useQueue } from '@/stores/queue'
 
 /**
@@ -23,6 +24,7 @@ export function PlaylistPage() {
   const [error, setError] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
   const enqueuePlaylist = useQueue((s) => s.enqueuePlaylist)
+  const slug = useAuth((s) => s.tenant?.slug)
 
   // Búsqueda en YouTube (Innertube) con debounce.
   const [results, setResults] = useState<YouTubeResult[]>([])
@@ -55,7 +57,12 @@ export function PlaylistPage() {
     debounceRef.current = setTimeout(async () => {
       setSearching(true)
       try {
-        setResults(await api<YouTubeResult[]>(`/client/search/?q=${encodeURIComponent(q)}`))
+        const slugParam = slug ? `&slug=${encodeURIComponent(slug)}` : ''
+        setResults(
+          await api<YouTubeResult[]>(
+            `/client/search/?q=${encodeURIComponent(q)}${slugParam}`,
+          ),
+        )
       } catch {
         setResults([])
       } finally {
@@ -65,7 +72,7 @@ export function PlaylistPage() {
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current)
     }
-  }, [query])
+  }, [query, slug])
 
   /** Agrega una canción a partir de una URL o ID de YouTube. */
   const handleAdd = async () => {

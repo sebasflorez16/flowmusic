@@ -197,3 +197,39 @@ body,
     transform: translateY(0) scale(1);
   }
 }
+
+/* Modo embebido en el panel del dueño: mini reproductor compacto. */
+.tv-mini .overlay {
+  padding: 8px 10px;
+  gap: 8px;
+}
+.tv-mini .now-playing .label {
+  font-size: 9px;
+  letter-spacing: 1px;
+}
+.tv-mini .now-playing .title {
+  font-size: 15px;
+  margin-top: 2px;
+}
+.tv-mini .now-playing .meta {
+  display: none;
+}
+.tv-mini .controls {
+  margin-top: 6px;
+  gap: 6px;
+}
+.tv-mini .mute-btn {
+  padding: 5px 10px;
+  font-size: 11px;
+}
+.tv-mini .next,
+.tv-mini .messages {
+  display: none;
+}
+.tv-mini .empty-tv {
+  font-size: 13px;
+  gap: 8px;
+}
+.tv-mini .tv-logo {
+  width: 60px;
+}

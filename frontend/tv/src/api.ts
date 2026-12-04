@@ -11,3 +11,17 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   }
   return (await response.json()) as T
 }
+
+/**
+ * Avisa al backend que la TV se cerró (beacon). Así el panel del dueño puede
+ * tomar el relevo de inmediato sin esperar a que expire la presencia.
+ */
+export function notifyTVClosed(slug: string, sessionId?: string): void {
+  const query = sessionId ? `?sid=${encodeURIComponent(sessionId)}` : ''
+  const url = `${API_URL}/client/${slug}/tv-closed/${query}`
+  if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
+    navigator.sendBeacon(url)
+  } else {
+    void fetch(url, { method: 'POST', keepalive: true })
+  }
+}
